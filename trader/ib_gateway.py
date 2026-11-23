@@ -26,7 +26,7 @@ from .models import Book, Gateway, OptionSpec, OrderEvent, OrderReq, Quote
 log = logging.getLogger("ib")
 
 # Informational messages IB sends on a healthy connection.
-BENIGN = {2104, 2106, 2107, 2108, 2119, 2158, 10167}
+BENIGN = {2104, 2106, 2107, 2108, 2119, 2158, 2176, 10167}  # 2176: old ibapi lacks fractional sizes
 DEPTH_ERRORS = {309, 310, 316, 317, 10092, 10090, 10089, 354}
 PRICE_TICKS = {1: "bid", 66: "bid", 2: "ask", 67: "ask", 4: "last", 68: "last", 9: "close", 75: "close"}
 SIZE_TICKS = {0: "bid_size", 69: "bid_size", 3: "ask_size", 70: "ask_size"}
