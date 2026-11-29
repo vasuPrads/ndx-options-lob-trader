@@ -17,7 +17,13 @@ from trader.ib_gateway import IBGateway  # noqa: E402
 from trader.models import OrderReq  # noqa: E402
 
 
+# IB sends these as "errors" but they are notices, not failures:
+#   399 = order warning (e.g. "won't be placed until the market opens"), 202 = order cancelled notice.
+INFO_CODES = {399, 202}
+
+
 def wait_for(gw, oid, statuses, timeout):
+    """Wait for a status in `statuses` or a real error. Informational notices are recorded but skipped."""
     end, seen = time.time() + timeout, []
     while time.time() < end:
         try:
@@ -27,6 +33,8 @@ def wait_for(gw, oid, statuses, timeout):
         if ev.oid != oid:
             continue
         seen.append((ev.kind, ev.status, ev.code, ev.msg))
+        if ev.kind == "error" and ev.code in INFO_CODES:
+            continue
         if ev.kind == "error" or (ev.kind == "status" and ev.status in statuses):
             return ev, seen
     return None, seen
@@ -77,8 +85,9 @@ def main() -> int:
         gw.cancel(oid)
         ev, seen = wait_for(gw, oid, {"Cancelled", "ApiCancelled"}, 10)
         print("cancel:", seen)
-        ok = ev is not None and ev.kind == "status"
-        print("PASS: order accepted and cancelled" if ok else "FAIL: cancel not confirmed - check Gateway and cancel manually")
+        ok = ev is not None and ev.kind == "status" and ev.status in ("Cancelled", "ApiCancelled")
+        print("PASS: order accepted and cancelled" if ok else
+              "FAIL: no 'Cancelled' status from IB - the order may still be live; check Gateway and cancel manually")
         return 0 if ok else 1
     finally:
         time.sleep(0.5)
