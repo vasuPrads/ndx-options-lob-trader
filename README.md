@@ -40,7 +40,7 @@ selected stock, open positions, the trade blotter, the equity curve, an activity
 3. **Contract:** buy a near-ATM **call** (bullish) or **put** (bearish), expiry 2–14 days out; skip if
    the option spread is wider than 6 % of mid or the premium is under $0.30.
 4. **Entry:** marketable limit at the ask (+1 tick of protection); cancel if unfilled after 2.5 s.
-5. **Exit:** +4 % take-profit, −5 % stop (marked at the bid), 25 s time stop, or signal flip; exits
+5. **Exit:** +4 % take-profit, −3 % stop (marked at the bid), 25 s time stop, or signal flip; exits
    are limit-at-bid, re-priced every 1.5 s, escalating to market.
 6. **Risk:** ≤ 5 open positions, 1 per stock, ≤ 20 entries/min, 3 s per-stock cooldown, $500 daily
    loss limit (auto kill-switch), no entries in the first 5 / last 15 minutes of the session,

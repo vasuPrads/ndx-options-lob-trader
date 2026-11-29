@@ -48,7 +48,7 @@ class Config:
     entry_timeout_s: float = 2.5         # cancel unfilled entry after this
     exit_replace_s: float = 1.5          # re-price unfilled exit after this
     take_profit_pct: float = 0.04        # on premium, marked at the bid
-    stop_loss_pct: float = 0.05
+    stop_loss_pct: float = 0.03
     max_hold_s: float = 25.0
 
     # ---- risk ------------------------------------------------------------

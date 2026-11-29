@@ -53,6 +53,8 @@ def test_exit_reasons():
     c = cfg()
     assert exit_reason(1, 1.00, 1.05, 1, 0.8, c) == "TP"
     assert exit_reason(1, 1.00, 0.94, 1, 0.8, c) == "SL"
+    assert exit_reason(1, 1.00, 0.96, 1, 0.8, c) == "SL"        # -4 % is past the -3 % stop
+    assert exit_reason(1, 1.00, 0.98, 1, 0.8, c) is None        # -2 % is still inside it
     assert exit_reason(1, 1.00, 1.00, 99, 0.8, c) == "TIME"
     assert exit_reason(1, 1.00, 1.00, 1, -0.6, c) == "FLIP"
     assert exit_reason(-1, 1.00, 1.00, 1, 0.6, c) == "FLIP"
