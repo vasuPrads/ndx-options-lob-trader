@@ -55,6 +55,25 @@ What changes in FX mode:
 - Only these four pairs stream with `ibapi` 9.81 from pip; EUR.USD, GBP.USD, crypto and others fail
   with IB error 10285 until `ibapi` is upgraded to IB's newer client.
 
+## Measuring the signal before trading it
+
+Record the live book and the trader's score (no orders), then test whether the score predicts the
+next seconds of price by more than it costs to trade:
+
+```powershell
+# record IDEALPRO FX (Ctrl+C to stop, or --hours N); CSV goes to data\recordings\
+.\.venv\Scripts\python.exe scripts\record_book.py --asset fx --hours 20
+
+# analyze one or more recordings -> prints a report and saves <file>_report.md
+.\.venv\Scripts\python.exe scripts\analyze_recording.py data\recordings\fx_ib_YYYYMMDD_HHMMSS.csv
+```
+
+The report shows each feature's correlation with the forward move (1-60 s), the average move by
+score bucket, and a back-test that trades like the bot: cross the spread in and out, pay IB
+commission, one position per symbol, for several thresholds and holding times. Depth is pinned to
+the first three symbols while recording, so their rows always have L2. Stop the trader first: both
+need IB's ~3 depth slots. Log out of the live IBKR account everywhere, or IB cuts the paper data.
+
 ## What the dashboard shows
 
 KPIs (day P&L, trades/min vs. cap, win rate, open positions, commissions), the 10-stock watchlist
