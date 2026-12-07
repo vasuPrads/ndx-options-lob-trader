@@ -136,6 +136,7 @@ class Engine:
         self._eq_ts = 0.0
         self._sync_ts = 0.0
         self._reconnect_ts = 0.0
+        self._resub_ts = 0.0
         self._starting = False
         self._stop = False
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="engine")
@@ -472,6 +473,10 @@ class Engine:
         if gst.get("data_blocked"):
             for sym in self.cfg.symbols:
                 self.block[sym] = "no market data (live login elsewhere)"
+            if now - self._resub_ts > 30:
+                self._resub_ts = now
+                self.note("market data blocked by a live login elsewhere - re-requesting", "warn", now)
+                self.gw.resubscribe()
             return
         if gst.get("delayed") and not self.cfg.allow_delayed:
             for sym in self.cfg.symbols:

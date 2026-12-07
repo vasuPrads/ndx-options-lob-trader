@@ -144,6 +144,9 @@ class Gateway(ABC):
         """FX mode: contract details for a pair (min tick, conId)."""
         raise NotImplementedError
 
+    def resubscribe(self) -> None:
+        """Re-request quote streams after the broker cut them. Optional."""
+
     @abstractmethod
     def subscribe_option(self, spec: OptionSpec) -> None: ...
 

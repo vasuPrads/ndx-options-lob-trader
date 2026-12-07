@@ -206,6 +206,24 @@ class IBGateway(Gateway):
                 self._md[rid] = ("u", sym)
                 app.reqMktData(rid, self._underlying(sym), "", False, False, [])
 
+    def resubscribe(self) -> None:
+        """Re-request every quote stream (e.g. after a competing live login took the data away)."""
+        if not self.connected or self.app is None:
+            return
+        with self._lock:
+            for rid, (kind, key) in list(self._md.items()):
+                if kind != "u":
+                    continue
+                try:
+                    self.app.cancelMktData(rid)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._md.pop(rid, None)
+                new = next(self._rid)
+                self._md[new] = ("u", key)
+                self.app.reqMktData(new, self._underlying(key), "", False, False, [])
+        log.info("re-requested market data for %d symbols", len(self.cfg.symbols))
+
     def stop(self, quiet: bool = False) -> None:
         app, self.app, self.connected = self.app, None, False
         if app is not None:
@@ -272,7 +290,7 @@ class IBGateway(Gateway):
             # Paper accounts share the live account's data; a live login elsewhere takes it away.
             self.competing_ts = time.time()
             self.message = ("No market data: your LIVE IBKR account is logged in elsewhere (TWS, Client Portal "
-                            "or mobile app). Log out there - data resumes automatically.")
+                            "or mobile app). Log out there; the trader re-requests data every 30 s.")
             log.warning(self.message)
             return
         if reqId in self._depth_req:

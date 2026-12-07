@@ -271,3 +271,17 @@ def test_ib_competing_live_session_blocks_until_ticks_return():
     gw._on_tick(5, 1, 160.1, price=True)       # real-time bid tick arrives again
     st = gw.status()
     assert not st["data_blocked"] and not st["message"].startswith("No market data")
+
+
+def test_engine_resubscribes_while_data_blocked():
+    eng, gw, now = run_sim(5, asset="fx", symbols=["USD.JPY"])
+    calls = []
+    gw.resubscribe = lambda: calls.append(1)
+    real_status = gw.status
+    gw.status = lambda: {**real_status(), "data_blocked": True}
+    for _ in range(700):                       # 70 s
+        now += 0.1
+        gw.step(now)
+        eng.step(now)
+    assert len(calls) == 3                     # at 0 s, 30 s, 60 s
+    assert all(b.startswith("no market data") for b in eng.block.values())
