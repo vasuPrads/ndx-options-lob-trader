@@ -469,6 +469,10 @@ class Engine:
             for sym in self.cfg.symbols:
                 self.block[sym] = "API read-only"
             return
+        if gst.get("data_blocked"):
+            for sym in self.cfg.symbols:
+                self.block[sym] = "no market data (live login elsewhere)"
+            return
         if gst.get("delayed") and not self.cfg.allow_delayed:
             for sym in self.cfg.symbols:
                 self.block[sym] = "delayed data"

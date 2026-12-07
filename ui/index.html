@@ -231,7 +231,7 @@ function render(){
   let b = null;
   if (r.killed) b = ['red', `Kill switch active — ${r.reason}. No new entries; open positions are being closed.`];
   else if (!g.connected) b = ['red', `Broker not connected — ${g.message||''} Retrying every 10 s.`];
-  else if (g.read_only) b = ['red', g.message];
+  else if (g.read_only || g.data_blocked) b = ['red', g.message];
   else if (delayed) b = ['amber', 'Data is delayed (no live market-data subscription). Entries are blocked — delayed quotes cannot support this strategy.'];
   else if (st==='closed') b = ['amber', `Market closed (${S.session.msg}). Entries paused; the dashboard keeps updating.`];
   else if (S.mode==='sim') b = ['blue', 'Synthetic market — order-book pressure is deliberately predictive here. Use it to check behaviour, not to judge profitability.'];

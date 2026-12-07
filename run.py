@@ -31,9 +31,13 @@ def main() -> None:
     ap.add_argument("--max-daily-loss", type=float, default=500.0)
     ap.add_argument("--quantity", type=int, default=1, help="option contracts per trade")
     ap.add_argument("--fx-quantity", type=int, default=100_000, help="FX base-currency units per trade")
+    ap.add_argument("--entry-threshold", type=float, default=0.55,
+                    help="|signal score| needed (for 3 ticks) to enter; lower = more, noisier trades")
     ap.add_argument("--seed", type=int, help="sim random seed")
     a = ap.parse_args()
 
+    if not 0.0 < a.entry_threshold < 1.0:
+        sys.exit("--entry-threshold must be between 0 and 1")
     if a.port in LIVE_PORTS:
         sys.exit(f"Port {a.port} is a LIVE port. This trader is paper-only.")
 
@@ -45,7 +49,7 @@ def main() -> None:
         allow_delayed=a.allow_delayed,
         enforce_session=(a.mode == "ib") and not a.ignore_hours,
         max_entries_per_min=a.max_entries_per_min, max_open_positions=a.max_open,
-        max_daily_loss=a.max_daily_loss, quantity=a.quantity, fx_quantity=a.fx_quantity, sim_seed=a.seed,
+        max_daily_loss=a.max_daily_loss, entry_threshold=a.entry_threshold, quantity=a.quantity, fx_quantity=a.fx_quantity, sim_seed=a.seed,
     )
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     logging.getLogger("ibapi").setLevel(logging.WARNING)  # the client logs every message at INFO

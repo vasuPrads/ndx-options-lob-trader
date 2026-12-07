@@ -126,6 +126,7 @@ class IBGateway(Gateway):
         self.events: queue.Queue = queue.Queue()
         self.depth_available = True
         self.read_only = False
+        self.competing_ts = 0.0
         self.fx = getattr(cfg, "asset", "options") == "fx"
         self._smart_depth = not self.fx   # IDEALPRO depth is per-venue, not SMART-aggregated
 
@@ -230,9 +231,13 @@ class IBGateway(Gateway):
     def status(self) -> dict:
         now = time.time()
         delayed = self._delayed_ts > 0 and (now - self._delayed_ts) < 30 and (now - self._rt_ts) > 30
+        # data cut by a competing live login: true until real-time ticks flow again
+        blocked = self.competing_ts > 0 and self._rt_ts < self.competing_ts
+        if self.competing_ts and not blocked and self.message.startswith("No market data"):
+            self.message = f"connected to paper session on port {self.port}"
         return {"connected": self.connected, "kind": "ib", "accounts": self.accounts, "port": self.port,
                 "delayed": delayed, "depth": self.depth_available, "message": self.message,
-                "read_only": self.read_only}
+                "read_only": self.read_only, "data_blocked": blocked}
 
     def account_info(self) -> dict:
         return dict(self._acct)
@@ -253,6 +258,22 @@ class IBGateway(Gateway):
         if r is not None:
             r.err = (code, msg)
             r.ev.set()
+            return
+        if code == 317 and reqId in self._depth_req:
+            # "Market depth data has been RESET": routine (e.g. after a data-farm reconnect).
+            # Empty our copy of that book; IB re-sends it from scratch.
+            sym = self._depth_req[reqId]
+            with self._lock:
+                self._depth_raw[sym] = {"bids": [], "asks": []}
+                self.books.pop(sym, None)
+            log.info("depth reset for %s", sym)
+            return
+        if code == 10197:
+            # Paper accounts share the live account's data; a live login elsewhere takes it away.
+            self.competing_ts = time.time()
+            self.message = ("No market data: your LIVE IBKR account is logged in elsewhere (TWS, Client Portal "
+                            "or mobile app). Log out there - data resumes automatically.")
+            log.warning(self.message)
             return
         if reqId in self._depth_req:
             sym = self._depth_req[reqId]

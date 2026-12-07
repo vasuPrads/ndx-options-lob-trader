@@ -243,3 +243,31 @@ def test_fx_kill_switch_flattens_shorts_too():
         gw.step(now)
         eng.step(now)
     assert not eng.active
+
+
+def test_ib_depth_reset_317_is_not_a_permission_failure():
+    from trader.ib_gateway import IBGateway
+    from trader.models import Book
+    gw = IBGateway(cfg(mode="ib", asset="fx", symbols=["USD.JPY"]), 4002)
+    gw._depth_req[1013] = "USD.JPY"
+    gw._depth_by_sym["USD.JPY"] = 1013
+    gw._depth_raw["USD.JPY"] = {"bids": [(160.1, 1e6)], "asks": [(160.2, 1e6)]}
+    gw.books["USD.JPY"] = Book([(160.1, 1e6)], [(160.2, 1e6)], 0.0)
+    for _ in range(3):
+        gw._on_error(1013, 317, "Market depth data has been RESET.")
+    assert gw.depth_available, "317 is routine - depth must stay on"
+    assert gw._depth_raw["USD.JPY"] == {"bids": [], "asks": []} and "USD.JPY" not in gw.books
+
+
+def test_ib_competing_live_session_blocks_until_ticks_return():
+    import time as _t
+    from trader.ib_gateway import IBGateway
+    gw = IBGateway(cfg(mode="ib", asset="fx", symbols=["USD.JPY"]), 4002)
+    gw.port = 4002
+    gw._md[5] = ("u", "USD.JPY")
+    gw._on_error(5, 10197, "No market data during competing live session")
+    assert gw.status()["data_blocked"]
+    _t.sleep(0.01)
+    gw._on_tick(5, 1, 160.1, price=True)       # real-time bid tick arrives again
+    st = gw.status()
+    assert not st["data_blocked"] and not st["message"].startswith("No market data")
