@@ -14,6 +14,8 @@ def session_state(now: float, cfg) -> tuple:
     if not cfg.enforce_session:
         return "open", "session check off"
     dt = datetime.fromtimestamp(now, ET)
+    if getattr(cfg, "asset", "options") == "fx":
+        return fx_session_state(dt)
     if dt.weekday() >= 5:
         return "closed", "weekend"
     t = dt.hour * 60 + dt.minute + dt.second / 60
@@ -24,6 +26,22 @@ def session_state(now: float, cfg) -> tuple:
         return "pre", "opening buffer"
     if t >= c - cfg.no_entry_before_close_min:
         return "post", "closing buffer - flattening"
+    return "open", ""
+
+
+def fx_session_state(dt: datetime) -> tuple:
+    """Spot FX trades Sunday 17:00 ET to Friday 17:00 ET. Around the daily 17:00 ET rollover
+    spreads blow out and IB has a short maintenance break, so: flatten from 16:45, no
+    trading 16:55-17:15, closed over the weekend."""
+    wd = dt.weekday()  # Mon=0 .. Sun=6
+    t = dt.hour * 60 + dt.minute + dt.second / 60
+    roll = 17 * 60
+    if wd == 5 or (wd == 4 and t >= roll) or (wd == 6 and t < roll):
+        return "closed", "FX weekend (Fri 17:00 - Sun 17:00 ET)"
+    if roll - 5 <= t < roll + 15:
+        return "closed", "daily FX rollover (16:55-17:15 ET)"
+    if roll - 15 <= t < roll - 5:
+        return "post", "rollover buffer - flattening"
     return "open", ""
 
 

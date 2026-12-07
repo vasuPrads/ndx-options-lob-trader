@@ -62,10 +62,41 @@ class OptionSpec:
         return f"{self.symbol} {e[4:6]}/{e[6:8]} {self.strike:g}{self.right}"
 
 
+@dataclass(frozen=True)
+class FxSpec:
+    """A spot FX pair on IDEALPRO, e.g. "USD.JPY" (base USD, quote JPY). Quantity is in base units."""
+    symbol: str
+    con_id: int = 0
+    min_tick: float = 0.00005     # IB price increment for orders (0.005 for JPY pairs)
+
+    @property
+    def base(self) -> str:
+        return self.symbol.split(".")[0]
+
+    @property
+    def quote(self) -> str:
+        return self.symbol.split(".")[1]
+
+    @property
+    def key(self) -> str:
+        return self.symbol
+
+    @property
+    def label(self) -> str:
+        return self.symbol
+
+
+def price_decimals(symbol: str) -> int:
+    """Display precision: options/stocks 2, JPY pairs 3, other FX pairs 5."""
+    if "." not in symbol:
+        return 2
+    return 3 if symbol.endswith(".JPY") else 5
+
+
 @dataclass
 class OrderReq:
     oid: int
-    spec: OptionSpec
+    spec: "OptionSpec | FxSpec"
     action: str              # BUY | SELL
     qty: int
     limit: float | None      # None = market
@@ -82,6 +113,7 @@ class OrderEvent:
     commission: float = 0.0
     code: int = 0
     msg: str = ""
+    ccy: str = "USD"         # currency of `commission`
 
 
 class Gateway(ABC):
@@ -107,6 +139,10 @@ class Gateway(ABC):
 
     @abstractmethod
     def resolve_options(self, symbol: str, spot: float) -> list: ...
+
+    def resolve_fx(self, symbol: str) -> "FxSpec | None":
+        """FX mode: contract details for a pair (min tick, conId)."""
+        raise NotImplementedError
 
     @abstractmethod
     def subscribe_option(self, spec: OptionSpec) -> None: ...

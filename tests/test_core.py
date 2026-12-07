@@ -154,3 +154,92 @@ def test_daily_loss_limit_trips_kill():
     eng, gw, now = run_sim(300, max_daily_loss=1.0)    # absurdly tight
     assert eng.risk.killed
     assert "daily loss" in eng.risk.kill_reason
+
+
+# ---- FX mode ----------------------------------------------------------------------
+def test_fx_exit_reasons_long_and_short():
+    from trader.strategy import fx_exit_reason
+    c = cfg(asset="fx")                      # TP 2.0 bp, SL 1.5 bp
+    e = 100.0
+    assert fx_exit_reason(1, e, e * (1 + 2.1e-4), 1, 0.8, c) == "TP"
+    assert fx_exit_reason(1, e, e * (1 - 1.6e-4), 1, 0.8, c) == "SL"
+    assert fx_exit_reason(1, e, e * (1 + 1.0e-4), 1, 0.8, c) is None
+    # short: profit when the price falls, loss when it rises
+    assert fx_exit_reason(-1, e, e * (1 - 2.1e-4), 1, -0.8, c) == "TP"
+    assert fx_exit_reason(-1, e, e * (1 + 1.6e-4), 1, -0.8, c) == "SL"
+    assert fx_exit_reason(-1, e, e, 1, 0.6, c) == "FLIP"
+    assert fx_exit_reason(-1, e, e, 99, -0.8, c) == "TIME"
+
+
+def test_fx_session_clock():
+    import calendar
+    c = Config(asset="fx")
+    # times in UTC; ET = UTC-5 in December
+    assert session_state(calendar.timegm((2026, 12, 7, 15, 0, 0)), c)[0] == "open"      # Mon 10:00 ET
+    assert session_state(calendar.timegm((2026, 12, 8, 3, 0, 0)), c)[0] == "open"       # Mon 22:00 ET
+    assert session_state(calendar.timegm((2026, 12, 7, 21, 50, 0)), c)[0] == "post"     # 16:50 ET
+    assert session_state(calendar.timegm((2026, 12, 7, 22, 5, 0)), c)[0] == "closed"    # 17:05 ET rollover
+    assert session_state(calendar.timegm((2026, 12, 11, 22, 30, 0)), c)[0] == "closed"  # Fri 17:30 ET
+    assert session_state(calendar.timegm((2026, 12, 12, 15, 0, 0)), c)[0] == "closed"   # Saturday
+    assert session_state(calendar.timegm((2026, 12, 13, 21, 0, 0)), c)[0] == "closed"   # Sun 16:00 ET
+    assert session_state(calendar.timegm((2026, 12, 13, 22, 30, 0)), c)[0] == "open"    # Sun 17:30 ET
+
+
+def test_fx_position_pnl_signs_and_usd_conversion():
+    from trader.engine import Position
+    from trader.models import FxSpec
+    # short 100k USD.JPY: sold 160.000, bought back 159.900 -> +10,000 JPY -> at 1/159.9 USD per JPY
+    p = Position(1, "USD.JPY", FxSpec("USD.JPY", min_tick=0.005), -1, 100_000, -0.7,
+                 side=-1, mult=1.0, usd_rate=1 / 159.9)
+    p.qty, p.entry_notional = 100_000, 100_000 * 160.0
+    p.exit_qty, p.exit_notional = 100_000, 100_000 * 159.9
+    assert abs(p.gross_realized - 10_000 / 159.9) < 1e-6
+    assert p.open_action == "SELL" and p.close_action == "BUY"
+    # long NZD.USD loses 2 pips on 100k -> -$20 (quote currency is USD)
+    q = Position(2, "NZD.USD", FxSpec("NZD.USD"), 1, 100_000, 0.7, side=1, mult=1.0)
+    q.qty, q.entry_notional = 100_000, 100_000 * 0.5402
+    q.exit_qty, q.exit_notional = 100_000, 100_000 * 0.5400
+    assert abs(q.gross_realized + 20.0) < 1e-6
+
+
+def test_fx_sim_trades_long_and_short_with_balanced_ledger():
+    import json
+    c = cfg(asset="fx", symbols=["USD.JPY", "EUR.JPY", "NZD.USD", "USD.MXN"])
+    gw = SimGateway(c)
+    sent = []
+    real_place = gw.place
+    gw.place = lambda req: (sent.append(req), real_place(req))
+    eng = Engine(c, gw, Store(":memory:"))
+    now = time.time()
+    gw.step(now)
+    for _ in range(3000):
+        now += 0.1
+        gw.step(now)
+        eng.step(now)
+    assert eng.closed, "FX engine should complete trades on the synthetic market"
+    # every limit price we send respects the pair's IB order tick (fills may sit between ticks)
+    for req in sent:
+        if req.limit is not None:
+            t = req.spec.min_tick
+            assert abs(req.limit / t - round(req.limit / t)) < 1e-6, (req.spec.symbol, req.limit, t)
+    sides = {p.side for p in eng.closed}
+    assert sides == {1, -1}, "should both buy and sell short"
+    for p in eng.closed:
+        assert p.exit_qty == p.qty == eng.cfg.fx_quantity
+        assert p.mult == 1.0 and p.side == p.direction
+        assert p.commission >= 2 * eng.cfg.fx_commission_min - 1e-9   # $2 min on entry and exit
+    assert abs(eng.realized() - sum(p.net for p in eng.closed)) < 1e-9
+    assert len(eng.active) <= eng.cfg.max_open_positions
+    snap = eng.snapshot(now)
+    assert snap["asset"] == "fx" and {s["dp"] for s in snap["symbols"]} == {3, 5}
+    json.dumps(snap)
+
+
+def test_fx_kill_switch_flattens_shorts_too():
+    eng, gw, now = run_sim(120, asset="fx", symbols=["USD.JPY", "NZD.USD"])
+    eng.kill("test")
+    for _ in range(80):
+        now += 0.1
+        gw.step(now)
+        eng.step(now)
+    assert not eng.active

@@ -6,6 +6,10 @@ from dataclasses import asdict, dataclass, field
 # Ten most option-liquid NASDAQ-100 names.
 UNIVERSE = ["NVDA", "TSLA", "AAPL", "AMZN", "META", "MSFT", "GOOGL", "AVGO", "AMD", "NFLX"]
 
+# IDEALPRO FX pairs that stream through the API with ibapi 9.81 (others need a newer ibapi:
+# IB error 10285 "fractional size rules"). Real-time FX quotes + L2 depth are free on IBKR.
+FX_UNIVERSE = ["USD.JPY", "EUR.JPY", "NZD.USD", "USD.MXN"]
+
 # Never connect to these: they are IB's LIVE-trading ports.
 LIVE_PORTS = {4001, 7496}
 
@@ -14,6 +18,7 @@ LIVE_PORTS = {4001, 7496}
 class Config:
     # ---- runtime ---------------------------------------------------------
     mode: str = "sim"                    # "sim" (synthetic feed) | "ib" (IBKR paper)
+    asset: str = "options"               # "options" (NDX stock options) | "fx" (spot FX pairs)
     host: str = "127.0.0.1"
     ib_ports: tuple = (4002, 7497)       # Gateway paper, TWS paper
     client_id: int = 17
@@ -50,6 +55,16 @@ class Config:
     take_profit_pct: float = 0.04        # on premium, marked at the bid
     stop_loss_pct: float = 0.03
     max_hold_s: float = 25.0
+
+    # ---- FX mode (asset="fx") --------------------------------------------
+    # Trades the pair itself, long or short. Thresholds are in basis points of price
+    # because a pip means different things on USD.JPY and NZD.USD.
+    fx_quantity: int = 100_000           # base-currency units per trade (IDEALPRO min is ~25k)
+    fx_take_profit_bps: float = 2.0      # marked at the price we could close at
+    fx_stop_loss_bps: float = 1.5
+    fx_max_spread_bps: float = 1.0       # skip if (ask-bid)/mid is wider
+    fx_commission_bps: float = 0.2       # sim only: IBKR Pro FX ~0.2 bp of value, $2 minimum
+    fx_commission_min: float = 2.0
 
     # ---- risk ------------------------------------------------------------
     max_open_positions: int = 5

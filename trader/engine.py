@@ -16,10 +16,10 @@ from dataclasses import dataclass, field
 
 from .config import Config
 from .features import SymbolFeatures, Snapshot
-from .models import MULT, Gateway, OptionSpec, OrderEvent, OrderReq
+from .models import MULT, FxSpec, Gateway, OptionSpec, OrderEvent, OrderReq, price_decimals
 from .risk import RiskManager, session_state
 from .store import Store
-from .strategy import EntryGate, exit_reason
+from .strategy import EntryGate, exit_reason, fx_exit_reason
 
 log = logging.getLogger("engine")
 
@@ -35,14 +35,16 @@ def option_tick(px: float) -> float:
 def round_to(px: float, tick: float, mode: str = "nearest") -> float:
     n = px / tick
     n = math.floor(n + 1e-9) if mode == "down" else math.ceil(n - 1e-9) if mode == "up" else round(n)
-    return round(n * tick, 4)
+    return round(n * tick, 8)
 
 
 @dataclass
 class Position:
+    """One round trip. Options: always bought to open (side +1); a put is direction -1.
+    FX: bought (side +1) or sold short (side -1) to open; side == direction."""
     pid: int
     sym: str
-    spec: OptionSpec
+    spec: "OptionSpec | FxSpec"
     direction: int
     want_qty: int
     signal: float
@@ -60,8 +62,11 @@ class Position:
     exit_qty: int = 0
     exit_notional: float = 0.0
     replace_pending: bool = False
-    commission: float = 0.0
+    commission: float = 0.0         # USD
     close_ts: float = 0.0
+    side: int = 1                   # +1 bought to open, -1 sold to open
+    mult: float = MULT              # 100 for options, 1 for FX (qty is in base units)
+    usd_rate: float = 1.0           # USD per 1 unit of the price currency (JPY, MXN, ...)
 
     @property
     def entry_px(self) -> float:
@@ -73,7 +78,15 @@ class Position:
 
     @property
     def gross_realized(self) -> float:
-        return (self.exit_notional - self.entry_px * self.exit_qty) * MULT
+        return self.side * (self.exit_notional - self.entry_px * self.exit_qty) * self.mult * self.usd_rate
+
+    @property
+    def open_action(self) -> str:
+        return "BUY" if self.side > 0 else "SELL"
+
+    @property
+    def close_action(self) -> str:
+        return "SELL" if self.side > 0 else "BUY"
 
     @property
     def net(self) -> float:
@@ -98,6 +111,8 @@ class Chain:
 class Engine:
     def __init__(self, cfg: Config, gw: Gateway, store: Store, loop=None):
         self.cfg, self.gw, self.store, self.loop = cfg, gw, store, loop
+        self.fx = cfg.asset == "fx"
+        self._usd: dict = {}
         self.run_id = int(time.time())
         self.risk = RiskManager(cfg)
         self.feats = {s: SymbolFeatures() for s in cfg.symbols}
@@ -127,6 +142,25 @@ class Engine:
         self.snapshot_data: dict = {}
         self.session = ("open", "")
 
+    # ---- instrument helpers ------------------------------------------------
+    def _quote(self, spec):
+        """Live quote of the thing we actually trade (the option, or the FX pair itself)."""
+        return self.gw.underlying.get(spec.symbol) if self.fx else self.gw.options.get(spec.key)
+
+    def usd_per(self, ccy: str) -> float | None:
+        """USD value of one unit of `ccy`, from the pairs we stream (USD.JPY -> JPY, NZD.USD -> NZD)."""
+        if ccy == "USD":
+            return 1.0
+        for sym, inverse in ((f"USD.{ccy}", True), (f"{ccy}.USD", False)):
+            q = self.gw.underlying.get(sym)
+            if q and q.valid and q.mid > 0:
+                self._usd[ccy] = 1.0 / q.mid if inverse else q.mid
+                return self._usd[ccy]
+        return self._usd.get(ccy)
+
+    def _px(self, sym: str, v: float) -> str:
+        return f"{v:.{price_decimals(sym)}f}"
+
     # ---- logging -----------------------------------------------------------
     def note(self, msg: str, level: str = "info", now: float | None = None) -> None:
         now = now or time.time()
@@ -150,7 +184,7 @@ class Engine:
         self.loop = asyncio.get_running_loop()
         self._starting = True
         await self.loop.run_in_executor(self.pool, self._safe_start)
-        self.note(f"engine started ({self.cfg.mode}) symbols={','.join(self.cfg.symbols)}")
+        self.note(f"engine started ({self.cfg.mode}, {self.cfg.asset}) symbols={','.join(self.cfg.symbols)}")
         next_snap = 0.0
         while not self._stop:
             t = time.time()
@@ -194,7 +228,7 @@ class Engine:
             self.snaps[sym] = snap
             self.gate_dir[sym] = self.gates[sym].update(snap.score)
             if now - self._hist_ts >= 0.5:
-                self.hist[sym].append((round(q.mid, 4), round(snap.score, 3)))
+                self.hist[sym].append((round(q.mid, 6), round(snap.score, 3)))
         if now - self._hist_ts >= 0.5:
             self._hist_ts = now
 
@@ -237,14 +271,19 @@ class Engine:
                         pos.fill_ts = now
                     if pos.state == "opening" and pos.qty >= pos.want_qty:
                         pos.state = "open"
-                        self.note(f"FILLED  BUY  {pos.spec.label} x{pos.qty} @ {pos.entry_px:.2f}", now=now)
+                        self.note(f"FILLED  {pos.open_action:<4} {pos.spec.label} x{pos.qty:,} @ "
+                                  f"{self._px(pos.sym, pos.entry_px)}", now=now)
             elif pos.state != "closed":
                 pos.exit_qty += int(ev.qty)
                 pos.exit_notional += ev.qty * ev.price
                 if pos.exit_qty >= pos.qty:
                     self._close(pos, now)
         elif ev.kind == "commission":
-            pos.commission += ev.commission
+            rate = self.usd_per(ev.ccy or "USD")
+            if rate is None:
+                self.note(f"commission in {ev.ccy} with no USD rate - booked 1:1", "warn", now)
+                rate = 1.0
+            pos.commission += ev.commission * rate
             if pos.state == "closed":
                 self.store.update_commission(self.run_id, pos.pid, pos.commission, pos.net)
         elif ev.kind == "status" and ev.status in DEAD:
@@ -263,7 +302,8 @@ class Engine:
                 return
             if pos.qty > 0:
                 pos.state = "open"
-                self.note(f"FILLED  BUY  {pos.spec.label} x{pos.qty} @ {pos.entry_px:.2f} (partial)", now=now)
+                self.note(f"FILLED  {pos.open_action:<4} {pos.spec.label} x{pos.qty:,} @ "
+                          f"{self._px(pos.sym, pos.entry_px)} (partial)", now=now)
             else:
                 self.unfilled += 1
                 self.active.pop(pos.sym, None)
@@ -277,13 +317,15 @@ class Engine:
             self.begin_exit(pos, pos.exit_reason or "RETRY", now)
 
     def _close(self, pos: Position, now: float) -> None:
+        if self.fx:
+            pos.usd_rate = self.usd_per(pos.spec.quote) or pos.usd_rate
         pos.state = "closed"
         pos.close_ts = now
         self.active.pop(pos.sym, None)
         self.closed.append(pos)
         self.store.add_trade(self.run_id, self.cfg.mode, self.trade_row(pos))
-        self.note(f"CLOSED  {pos.spec.label} {pos.exit_reason} entry {pos.entry_px:.2f} exit {pos.exit_px:.2f} "
-                  f"net ${pos.net:+.2f}", now=now)
+        self.note(f"CLOSED  {pos.spec.label} {pos.exit_reason} entry {self._px(pos.sym, pos.entry_px)} "
+                  f"exit {self._px(pos.sym, pos.exit_px)} net ${pos.net:+.2f}", now=now)
 
     # ---- chains / subscriptions -------------------------------------------
     def _maintain_chains(self, now: float) -> None:
@@ -294,9 +336,9 @@ class Engine:
             ch = self.chains.setdefault(sym, Chain())
             if ch.pending or now - ch.attempt_ts < 15:
                 continue
-            if ch.needs_refresh(now, q.mid):
+            if (not ch.specs) if self.fx else ch.needs_refresh(now, q.mid):
                 self._start_resolve(sym, ch, q.mid, now)
-        if now - self._sync_ts > 1.0:
+        if not self.fx and now - self._sync_ts > 1.0:
             self._sync_ts = now
             self._sync_subs()
 
@@ -312,9 +354,12 @@ class Engine:
 
     def _resolve_safe(self, sym: str, spot: float) -> list:
         try:
+            if self.fx:
+                spec = self.gw.resolve_fx(sym)
+                return [spec] if spec else []
             return self.gw.resolve_options(sym, spot)
         except Exception as e:  # noqa: BLE001
-            self.note(f"option chain lookup failed for {sym}: {e}", "warn")
+            self.note(f"contract lookup failed for {sym}: {e}", "warn")
             return []
 
     def _apply_chain(self, sym: str, ch: Chain, specs: list, spot: float, now: float) -> None:
@@ -322,6 +367,9 @@ class Engine:
         if not specs:
             return
         ch.specs, ch.ts = specs, now
+        if self.fx:
+            self.note(f"{sym}: IDEALPRO contract {specs[0].con_id}, order tick {specs[0].min_tick:g}", now=now)
+            return
         strikes = sorted({s.strike for s in specs})
         ch.center = min(strikes, key=lambda k: abs(k - spot))
         diffs = [b - a for a, b in zip(strikes, strikes[1:]) if b > a]
@@ -366,11 +414,16 @@ class Engine:
                     pos.cancel_sent = True
                     self.gw.cancel(pos.entry_oid)
             elif pos.state == "open":
-                oq = self.gw.options.get(pos.spec.key)
-                bid = oq.bid if oq and oq.fresh(now, self.cfg.stale_s) else 0.0
+                oq = self._quote(pos.spec)
+                fresh = bool(oq and oq.fresh(now, self.cfg.stale_s))
                 snap = self.snaps.get(pos.sym)
                 score = snap.score if snap else 0.0
-                reason = exit_reason(pos.direction, pos.entry_px, bid, now - pos.fill_ts, score, self.cfg)
+                if self.fx:
+                    mark = (oq.bid if pos.side > 0 else oq.ask) if fresh else 0.0
+                    reason = fx_exit_reason(pos.direction, pos.entry_px, mark, now - pos.fill_ts, score, self.cfg)
+                else:
+                    bid = oq.bid if fresh else 0.0
+                    reason = exit_reason(pos.direction, pos.entry_px, bid, now - pos.fill_ts, score, self.cfg)
                 if reason is None and sess == "post":
                     reason = "EOD"
                 if reason is None and self.risk.killed:
@@ -387,16 +440,22 @@ class Engine:
         remaining = pos.qty - pos.exit_qty
         if remaining <= 0:
             return
-        q = self.gw.options.get(pos.spec.key)
+        q = self._quote(pos.spec)
         pos.state = "closing"
         pos.exit_reason = pos.exit_reason or reason
         pos.exit_attempts += 1
         market = force_market or pos.exit_attempts >= 4 or not (q and q.valid)
-        limit = None if market else q.bid
+        limit = None
+        if not market:
+            if self.fx:   # cross the spread, on IB's order-price grid
+                tick = pos.spec.min_tick
+                limit = round_to(q.bid, tick, "down") if pos.side > 0 else round_to(q.ask, tick, "up")
+            else:
+                limit = q.bid
         oid = self.gw.next_oid()
         pos.exit_oid, pos.exit_sent_ts, pos.replace_pending = oid, now, False
         self.orders[oid] = (pos, "exit")
-        self.gw.place(OrderReq(oid, pos.spec, "SELL", remaining, limit, f"exit:{reason}"))
+        self.gw.place(OrderReq(oid, pos.spec, pos.close_action, remaining, limit, f"exit:{reason}"))
 
     def _entries(self, now: float, gst: dict) -> None:
         sess = self.session[0]
@@ -427,6 +486,9 @@ class Engine:
             self._try_enter(sym, self.gate_dir[sym], now)
 
     def _try_enter(self, sym: str, direction: int, now: float) -> None:
+        if self.fx:
+            self._try_enter_fx(sym, direction, now)
+            return
         ch = self.chains.get(sym)
         uq = self.gw.underlying.get(sym)
         if not ch or not ch.specs or not uq:
@@ -462,6 +524,44 @@ class Engine:
             return
         self.block[sym] = "no liquid option"
 
+    def _try_enter_fx(self, sym: str, direction: int, now: float) -> None:
+        """Trade the pair itself: buy on a bullish book, sell short on a bearish one."""
+        c = self.cfg
+        ch = self.chains.get(sym)
+        q = self.gw.underlying.get(sym)
+        if not ch or not ch.specs:
+            self.block[sym] = "no contract"
+            return
+        if not q or not q.fresh(now, c.stale_s) or q.mid <= 0:
+            self.block[sym] = "no quote"
+            return
+        spec: FxSpec = ch.specs[0]
+        spread_bps = q.spread / q.mid * 1e4
+        if spread_bps > c.fx_max_spread_bps:
+            self.block[sym] = f"spread {spread_bps:.1f} bp"
+            return
+        rate = self.usd_per(spec.quote)
+        if rate is None:
+            self.block[sym] = f"no USD rate for {spec.quote}"
+            return
+        tick = spec.min_tick
+        if direction > 0:
+            px = round_to(q.ask, tick, "up") + c.entry_slippage_ticks * tick
+        else:
+            px = round_to(q.bid, tick, "down") - c.entry_slippage_ticks * tick
+        px = round(px, 8)
+        self._pid += 1
+        pos = Position(self._pid, sym, spec, direction, c.fx_quantity, self.snaps[sym].score,
+                       sent_ts=now, side=direction, mult=1.0, usd_rate=rate)
+        oid = self.gw.next_oid()
+        pos.entry_oid = oid
+        self.orders[oid] = (pos, "entry")
+        self.active[sym] = pos
+        self.risk.record_entry(sym, now)
+        self.gw.place(OrderReq(oid, spec, pos.open_action, pos.want_qty, px, "entry"))
+        self.note(f"ENTRY   {pos.open_action:<4} {sym} x{pos.want_qty:,} lmt {self._px(sym, px)} "
+                  f"(score {pos.signal:+.2f}, spread {spread_bps:.2f} bp)", now=now)
+
     # ---- kill switch -------------------------------------------------------
     def kill(self, reason: str) -> None:
         self.risk.kill(reason)
@@ -489,9 +589,12 @@ class Engine:
         if pos.qty <= 0:
             return 0.0
         remaining = pos.qty - pos.exit_qty
-        oq = self.gw.options.get(pos.spec.key)
-        mark = oq.bid if oq and oq.valid else pos.entry_px
-        return (pos.exit_notional - pos.entry_px * pos.exit_qty + (mark - pos.entry_px) * remaining) * MULT - pos.commission
+        oq = self._quote(pos.spec)
+        mark = (oq.bid if pos.side > 0 else oq.ask) if oq and oq.valid else pos.entry_px
+        if self.fx:
+            pos.usd_rate = self.usd_per(pos.spec.quote) or pos.usd_rate
+        gross = pos.exit_notional - pos.entry_px * pos.exit_qty + (mark - pos.entry_px) * remaining
+        return pos.side * gross * pos.mult * pos.usd_rate - pos.commission
 
     def realized(self) -> float:
         return sum(p.net for p in self.closed)
@@ -514,7 +617,8 @@ class Engine:
     # ---- UI snapshot -------------------------------------------------------
     def trade_row(self, p: Position) -> dict:
         return {"pid": p.pid, "symbol": p.sym, "contract": p.spec.label, "direction": p.direction,
-                "qty": p.qty, "entry_px": round(p.entry_px, 4), "exit_px": round(p.exit_px, 4),
+                "qty": p.qty, "entry_px": round(p.entry_px, 6), "exit_px": round(p.exit_px, 6),
+                "dp": price_decimals(p.sym),
                 "entry_ts": p.fill_ts, "exit_ts": p.close_ts, "reason": p.exit_reason,
                 "signal": round(p.signal, 3), "gross": round(p.gross_realized, 2),
                 "commission": round(p.commission, 2), "net": round(p.net, 2)}
@@ -533,7 +637,8 @@ class Engine:
             chg = ((q.mid / q.close - 1) * 100) if q and q.close > 0 and q.mid > 0 else None
             syms.append({
                 "sym": s,
-                "last": round(q.mid, 2) if q and q.valid else None,
+                "dp": price_decimals(s),
+                "last": round(q.mid, 6) if q and q.valid else None,
                 "bid": q.bid if q else None, "ask": q.ask if q else None,
                 "bid_size": q.bid_size if q else None, "ask_size": q.ask_size if q else None,
                 "chg": round(chg, 2) if chg is not None else None,
@@ -547,15 +652,16 @@ class Engine:
             })
         positions = []
         for p in self.active.values():
-            oq = self.gw.options.get(p.spec.key)
+            oq = self._quote(p.spec)
             positions.append({
                 "sym": p.sym, "contract": p.spec.label, "dir": p.direction, "state": p.state, "qty": p.qty,
-                "entry": round(p.entry_px, 2), "bid": oq.bid if oq else None, "ask": oq.ask if oq else None,
+                "dp": price_decimals(p.sym) if self.fx else 2,
+                "entry": round(p.entry_px, 6), "bid": oq.bid if oq else None, "ask": oq.ask if oq else None,
                 "pnl": round(self.pos_pnl(p, now), 2),
                 "held": round(now - p.fill_ts, 1) if p.fill_ts else 0.0, "reason": p.exit_reason})
         acct = self.gw.account_info()
         return {
-            "ts": now, "mode": self.cfg.mode, "gateway": gst,
+            "ts": now, "mode": self.cfg.mode, "asset": self.cfg.asset, "gateway": gst,
             "session": {"state": self.session[0], "msg": self.session[1]},
             "risk": {"killed": self.risk.killed, "reason": self.risk.kill_reason,
                      "open": len(self.active), "max_open": self.cfg.max_open_positions,
@@ -573,5 +679,6 @@ class Engine:
             "log": list(self.logs)[:40],
             "config": {k: getattr(self.cfg, k) for k in (
                 "entry_threshold", "take_profit_pct", "stop_loss_pct", "max_hold_s", "quantity",
-                "max_open_positions", "max_entries_per_min", "max_daily_loss")},
+                "max_open_positions", "max_entries_per_min", "max_daily_loss",
+                "fx_quantity", "fx_take_profit_bps", "fx_stop_loss_bps", "fx_max_spread_bps")},
         }

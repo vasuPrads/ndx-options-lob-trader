@@ -41,3 +41,21 @@ def exit_reason(direction: int, entry_px: float, bid: float, held_s: float, scor
     if score * direction <= -cfg.flip_threshold:
         return "FLIP"
     return None
+
+
+def fx_exit_reason(direction: int, entry_px: float, mark: float, held_s: float, score: float, cfg) -> str | None:
+    """Exit rule for an FX position (long or short).
+
+    `mark` is the price we could close at now: the bid for a long, the ask for a short.
+    Thresholds are in basis points of the entry price."""
+    if entry_px > 0 and mark > 0:
+        pnl_bps = direction * (mark / entry_px - 1.0) * 1e4
+        if pnl_bps >= cfg.fx_take_profit_bps:
+            return "TP"
+        if pnl_bps <= -cfg.fx_stop_loss_bps:
+            return "SL"
+    if held_s >= cfg.max_hold_s:
+        return "TIME"
+    if score * direction <= -cfg.flip_threshold:
+        return "FLIP"
+    return None

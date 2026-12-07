@@ -14,10 +14,12 @@ import threading
 import time
 from datetime import date, datetime, timedelta
 
-from .models import Book, Gateway, OptionSpec, OrderEvent, OrderReq, Quote
+from .models import Book, FxSpec, Gateway, OptionSpec, OrderEvent, OrderReq, Quote, price_decimals
 
 START_PX = {"NVDA": 180.0, "TSLA": 400.0, "AAPL": 270.0, "AMZN": 230.0, "META": 600.0,
-            "MSFT": 490.0, "GOOGL": 300.0, "AVGO": 340.0, "AMD": 220.0, "NFLX": 1100.0}
+            "MSFT": 490.0, "GOOGL": 300.0, "AVGO": 340.0, "AMD": 220.0, "NFLX": 1100.0,
+            "USD.JPY": 160.35, "EUR.JPY": 174.33, "NZD.USD": 0.5400, "USD.MXN": 19.83,
+            "EUR.USD": 1.0870, "GBP.USD": 1.2700, "AUD.USD": 0.6500, "USD.CAD": 1.3800, "USD.CHF": 0.8900}
 
 
 def _ncdf(x: float) -> float:
@@ -38,7 +40,8 @@ def strike_step(px: float) -> float:
 
 
 class _Sym:
-    def __init__(self, px: float, rng: random.Random):
+    def __init__(self, px: float, rng: random.Random, fx: bool = False, dp: int = 2):
+        self.fx, self.dp = fx, dp
         self.px = px
         self.close = px
         self.pressure = 0.0
@@ -56,7 +59,9 @@ class SimGateway(Gateway):
         self.books: dict = {}
         self.events: queue.Queue = queue.Queue()
         self.depth_available = True
-        self._sym = {s: _Sym(START_PX.get(s, 100.0), self.rng) for s in cfg.symbols}
+        self.fx = getattr(cfg, "asset", "options") == "fx"
+        self._sym = {s: _Sym(START_PX.get(s, 1.0 if self.fx else 100.0), self.rng, self.fx, price_decimals(s))
+                     for s in cfg.symbols}
         self._subs: dict = {}      # key -> OptionSpec
         self._depth: set = set()
         self._orders: dict = {}
@@ -112,6 +117,19 @@ class SimGateway(Gateway):
                 out.append(OptionSpec(symbol, right, exp, k, con_id=abs(hash((symbol, exp, k, right))) % 10**9))
         return out
 
+    def resolve_fx(self, symbol: str) -> FxSpec:
+        tick = 0.005 if symbol.endswith(".JPY") else 0.00005
+        return FxSpec(symbol, con_id=abs(hash(symbol)) % 10**8, min_tick=tick)
+
+    def _usd_per(self, ccy: str) -> float:
+        if ccy == "USD":
+            return 1.0
+        q = self.underlying.get(f"USD.{ccy}")
+        if q and q.valid:
+            return 1.0 / q.mid
+        q = self.underlying.get(f"{ccy}.USD")
+        return q.mid if q and q.valid else 1.0
+
     def subscribe_option(self, spec: OptionSpec) -> None:
         with self._lock:
             self._subs[spec.key] = spec
@@ -158,23 +176,26 @@ class SimGateway(Gateway):
             s.until = now + rng.uniform(4, 14)
         s.pressure += (s.target - s.pressure) * min(1.0, 2.5 * dt) + rng.gauss(0, 0.04)
         s.pressure = max(-1.0, min(1.0, s.pressure))
-        drift = 0.0005 * s.pressure  # fraction / second: pressure leads price
-        s.px *= 1.0 + drift * dt + rng.gauss(0, 0.00025 * math.sqrt(max(dt, 1e-3)))
-        spread = max(0.01, round(s.px * 0.00005, 2))
-        bid = round(s.px - spread / 2, 2)
-        ask = round(bid + spread, 2)
+        if s.fx:   # FX moves in fractions of a basis point per second
+            drift, vol, spread_frac, base = 0.00003 * s.pressure, 0.00002, 0.00003, 2_000_000.0
+        else:      # pressure leads price
+            drift, vol, spread_frac, base = 0.0005 * s.pressure, 0.00025, 0.00005, 300.0
+        s.px *= 1.0 + drift * dt + rng.gauss(0, vol * math.sqrt(max(dt, 1e-3)))
+        unit = 10.0 ** -s.dp
+        spread = max(unit, round(s.px * spread_frac, s.dp))
+        bid = round(s.px - spread / 2, s.dp)
+        ask = round(bid + spread, s.dp)
         imb = max(-0.95, min(0.95, s.pressure + rng.gauss(0, 0.2)))
-        base = 300.0
         bsz = max(10.0, base * (1 + imb) * rng.uniform(0.8, 1.2))
         asz = max(10.0, base * (1 - imb) * rng.uniform(0.8, 1.2))
-        self.underlying[sym] = Quote(bid, ask, round(bsz), round(asz), round((bid + ask) / 2, 2), s.close, now)
+        self.underlying[sym] = Quote(bid, ask, round(bsz), round(asz), round((bid + ask) / 2, s.dp + 1), s.close, now)
         if sym in self._depth:
             bids, asks = [], []
             for i in range(self.cfg.depth_levels + 2):
                 lvl = max(10.0, base * (1 + imb * 0.9) * rng.uniform(0.6, 1.4) * (1 + 0.1 * i))
                 lvl2 = max(10.0, base * (1 - imb * 0.9) * rng.uniform(0.6, 1.4) * (1 + 0.1 * i))
-                bids.append((round(bid - i * spread, 2), round(lvl)))
-                asks.append((round(ask + i * spread, 2), round(lvl2)))
+                bids.append((round(bid - i * spread, s.dp), round(lvl)))
+                asks.append((round(ask + i * spread, s.dp), round(lvl2)))
             self.books[sym] = Book(bids, asks, now)
 
     def _quote_options(self, now: float) -> None:
@@ -198,7 +219,8 @@ class SimGateway(Gateway):
             if not o["acked"]:
                 o["acked"] = True
                 self.events.put(OrderEvent("status", oid, status="Submitted"))
-            q = self.options.get(req.spec.key)
+            fx = isinstance(req.spec, FxSpec)
+            q = self.underlying.get(req.spec.symbol) if fx else self.options.get(req.spec.key)
             if not q or not q.valid:
                 continue
             if req.action == "BUY":
@@ -208,7 +230,11 @@ class SimGateway(Gateway):
             if px is None:
                 continue
             del self._orders[oid]
-            comm = max(self.cfg.commission_min, self.cfg.commission_per_contract * req.qty)
+            if fx:
+                usd_value = req.qty * self._usd_per(req.spec.base)
+                comm = max(self.cfg.fx_commission_min, self.cfg.fx_commission_bps * 1e-4 * usd_value)
+            else:
+                comm = max(self.cfg.commission_min, self.cfg.commission_per_contract * req.qty)
             self.events.put(OrderEvent("fill", oid, qty=req.qty, price=px))
             self.events.put(OrderEvent("commission", oid, commission=comm))
             self.events.put(OrderEvent("status", oid, status="Filled", qty=req.qty, price=px))

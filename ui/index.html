@@ -106,7 +106,7 @@
 </head>
 <body>
 <header>
-  <div class="brand"><div class="logo">Q</div>NDX Options · LOB Trader</div>
+  <div class="brand"><div class="logo">Q</div><span id="brand-t">NDX Options · LOB Trader</span></div>
   <span class="pill" id="p-mode"><i></i><span>—</span></span>
   <span class="pill" id="p-conn"><i></i><span>connecting…</span></span>
   <span class="pill" id="p-feed"><i></i><span>feed</span></span>
@@ -131,7 +131,7 @@
 
   <section class="grid2">
     <div class="panel">
-      <h2>Watchlist · NASDAQ-100 top 10 <span class="cnt" id="wl-cnt"></span></h2>
+      <h2><span id="wl-title">Watchlist · NASDAQ-100 top 10</span> <span class="cnt" id="wl-cnt"></span></h2>
       <div class="scroll"><table id="wl">
         <thead><tr><th>Symbol</th><th>Last</th><th>Chg</th><th>Bid × Ask</th><th>Book imbalance</th><th>Score</th><th class="l">Signal</th><th>Src</th><th>Position</th></tr></thead>
         <tbody></tbody></table></div>
@@ -177,6 +177,7 @@ const $ = s => document.querySelector(s);
 const fmt = (n, d=2) => n==null||isNaN(n) ? '—' : Number(n).toLocaleString('en-US',{minimumFractionDigits:d,maximumFractionDigits:d});
 const money = (n, d=2) => n==null||isNaN(n) ? '—' : (n<0?'−$':'+$') + fmt(Math.abs(n), d);
 const cls = n => n>0 ? 'up' : n<0 ? 'dn' : 'mute';
+const spr = s => fmt(s.ask - s.bid, s.dp ?? 2) + (s.dp > 2 && s.bid > 0 ? ` (${fmt((s.ask - s.bid) / ((s.ask + s.bid) / 2) * 1e4, 2)} bp)` : '');
 const ET = {timeZone:'America/New_York', hour12:false};
 const tET = ts => new Date(ts*1000).toLocaleTimeString('en-US', {...ET, hour:'2-digit', minute:'2-digit', second:'2-digit'});
 
@@ -205,6 +206,12 @@ function line(c, ys, o={}){
 function render(){
   if (!S) return;
   const k = S.kpi, r = S.risk, g = S.gateway || {};
+
+  // title by asset class
+  const FX = S.asset === 'fx';
+  const title = FX ? 'FX · LOB Trader' : 'NDX Options · LOB Trader';
+  if ($('#brand-t').textContent !== title) { $('#brand-t').textContent = title; document.title = title; }
+  $('#wl-title').textContent = FX ? 'Watchlist · IDEALPRO FX pairs' : 'Watchlist · NASDAQ-100 top 10';
 
   // header pills
   const pm = $('#p-mode'); pm.className = 'pill ' + (S.mode==='sim' ? 'info' : 'ok');
@@ -248,13 +255,14 @@ function render(){
     const imb = f ? f.imb_ema : 0; const w = Math.min(50, Math.abs(imb)*50);
     const meter = `<span class="meter"><b style="${imb>=0 ? 'left:50%' : 'right:50%'};width:${w}%;background:${imb>=0?'var(--up)':'var(--dn)'}"></b></span>`;
     let sig = '<span class="chip flat">—</span>';
-    if (s.signal>0) sig = s.pos ? '<span class="chip call">▲ CALL signal</span>' : s.block ? `<span class="chip blk">▲ CALL · ${s.block}</span>` : '<span class="chip call">▲ BUY CALL</span>';
-    else if (s.signal<0) sig = s.pos ? '<span class="chip put">▼ PUT signal</span>' : s.block ? `<span class="chip blk">▼ PUT · ${s.block}</span>` : '<span class="chip put">▼ BUY PUT</span>';
+    const [UP, DN, BUP, BDN] = FX ? ['BUY', 'SELL', 'BUY', 'SELL'] : ['CALL', 'PUT', 'BUY CALL', 'BUY PUT'];
+    if (s.signal>0) sig = s.pos ? `<span class="chip call">▲ ${UP} signal</span>` : s.block ? `<span class="chip blk">▲ ${UP} · ${s.block}</span>` : `<span class="chip call">▲ ${BUP}</span>`;
+    else if (s.signal<0) sig = s.pos ? `<span class="chip put">▼ ${DN} signal</span>` : s.block ? `<span class="chip blk">▼ ${DN} · ${s.block}</span>` : `<span class="chip put">▼ ${BDN}</span>`;
     const pos = s.pos ? `<span class="chip st">${s.pos}</span>` : '<span class="mute">—</span>';
     return `<tr data-sym="${s.sym}" class="${s.sym===sel?'sel':''}">
-      <td class="sym">${s.sym}</td><td class="num">${s.last!=null?fmt(s.last):'—'}</td>
+      <td class="sym">${s.sym}</td><td class="num">${s.last!=null?fmt(s.last, s.dp):'—'}</td>
       <td class="num ${cls(s.chg)}">${s.chg!=null?(s.chg>0?'+':'')+fmt(s.chg)+'%':'—'}</td>
-      <td class="num mute">${s.bid!=null?fmt(s.bid)+' × '+fmt(s.ask):'—'}</td>
+      <td class="num mute">${s.bid!=null?fmt(s.bid, s.dp)+' × '+fmt(s.ask, s.dp):'—'}</td>
       <td>${meter}</td><td class="num ${cls(sc)}">${f?(sc>0?'+':'')+fmt(sc):'—'}</td>
       <td class="l">${sig}</td><td class="mute">${f?f.src:'—'}</td><td>${pos}</td></tr>`;
   }).join('');
@@ -265,8 +273,8 @@ function render(){
   $('#pos-cnt').textContent = S.positions.length + ' / ' + r.max_open;
   $('#pos tbody').innerHTML = S.positions.length ? S.positions.map(p => `<tr>
       <td class="l"><span class="${p.dir>0?'up':'dn'}">${p.dir>0?'▲':'▼'}</span> <b>${p.contract}</b></td>
-      <td class="l"><span class="chip st">${p.state}${p.reason?' · '+p.reason:''}</span></td><td class="num">${p.qty||'—'}</td>
-      <td class="num">${p.qty?fmt(p.entry):'—'}</td><td class="num mute">${p.bid!=null?fmt(p.bid)+' / '+fmt(p.ask):'—'}</td>
+      <td class="l"><span class="chip st">${p.state}${p.reason?' · '+p.reason:''}</span></td><td class="num">${p.qty?fmt(p.qty,0):'—'}</td>
+      <td class="num">${p.qty?fmt(p.entry, p.dp):'—'}</td><td class="num mute">${p.bid!=null?fmt(p.bid, p.dp)+' / '+fmt(p.ask, p.dp):'—'}</td>
       <td class="num ${cls(p.pnl)}">${p.qty?money(p.pnl):'—'}</td><td class="num mute">${p.qty?p.held.toFixed(1)+'s':'—'}</td></tr>`).join('')
     : '<tr><td colspan="7" class="empty">Flat — waiting for a signal that passes risk checks</td></tr>';
 
@@ -274,7 +282,7 @@ function render(){
   $('#tr-cnt').textContent = S.kpi.trades + ' round trips';
   $('#tr tbody').innerHTML = S.trades.length ? S.trades.map(t => `<tr>
       <td class="l num mute">${tET(t.exit_ts)}</td><td class="l"><span class="${t.direction>0?'up':'dn'}">${t.direction>0?'▲':'▼'}</span> ${t.contract}</td>
-      <td class="num">${fmt(t.entry_px)}</td><td class="num">${fmt(t.exit_px)}</td><td class="num mute">${(t.exit_ts-t.entry_ts).toFixed(1)}s</td>
+      <td class="num">${fmt(t.entry_px, t.dp ?? 2)}</td><td class="num">${fmt(t.exit_px, t.dp ?? 2)}</td><td class="num mute">${(t.exit_ts-t.entry_ts).toFixed(1)}s</td>
       <td class="l"><span class="chip ${t.reason==='TP'?'call':t.reason==='SL'?'put':'st'}">${t.reason}</span></td>
       <td class="num ${cls(t.net)}">${money(t.net)}</td></tr>`).join('')
     : '<tr><td colspan="7" class="empty">No completed trades yet</td></tr>';
@@ -292,7 +300,8 @@ function render(){
 function renderFocus(){
   const s = S.symbols.find(x => x.sym===sel); if (!s) return;
   $('#f-sym').textContent = s.sym; $('#f-name').textContent = s.sym;
-  $('#f-px').textContent = s.last!=null ? fmt(s.last) : '—';
+  const dp = s.dp ?? 2;
+  $('#f-px').textContent = s.last!=null ? fmt(s.last, dp) : '—';
   const c = $('#f-chg'); c.textContent = s.chg!=null ? (s.chg>0?'+':'')+fmt(s.chg)+'%' : ''; c.className = 'num ' + cls(s.chg);
   const f = s.feat;
   // ladder
@@ -300,22 +309,22 @@ function renderFocus(){
   if (s.book && s.book.bids.length) {
     const mx = Math.max(...s.book.bids.map(x=>x[1]), ...s.book.asks.map(x=>x[1]), 1);
     const asks = s.book.asks.slice().reverse();
-    rows += asks.map(([p,z]) => `<div class="lrow ask"><span class="px num">${fmt(p)}</span><div class="bg"><b style="width:${z/mx*100}%"></b></div><span class="sz num">${fmt(z,0)}</span></div>`).join('');
-    rows += `<div class="mid-row num">spread ${fmt(s.ask-s.bid)} · L2 depth</div>`;
-    rows += s.book.bids.map(([p,z]) => `<div class="lrow bid"><span class="px num">${fmt(p)}</span><div class="bg"><b style="width:${z/mx*100}%"></b></div><span class="sz num">${fmt(z,0)}</span></div>`).join('');
+    rows += asks.map(([p,z]) => `<div class="lrow ask"><span class="px num">${fmt(p, dp)}</span><div class="bg"><b style="width:${z/mx*100}%"></b></div><span class="sz num">${fmt(z,0)}</span></div>`).join('');
+    rows += `<div class="mid-row num">spread ${spr(s)} · L2 depth</div>`;
+    rows += s.book.bids.map(([p,z]) => `<div class="lrow bid"><span class="px num">${fmt(p, dp)}</span><div class="bg"><b style="width:${z/mx*100}%"></b></div><span class="sz num">${fmt(z,0)}</span></div>`).join('');
     $('#f-src').textContent = 'L2 depth';
   } else if (s.bid!=null) {
     const mx = Math.max(s.bid_size, s.ask_size, 1);
-    rows += `<div class="lrow ask"><span class="px num">${fmt(s.ask)}</span><div class="bg"><b style="width:${s.ask_size/mx*100}%"></b></div><span class="sz num">${fmt(s.ask_size,0)}</span></div>`;
-    rows += `<div class="mid-row num">spread ${fmt(s.ask-s.bid)} · top of book only (L1)</div>`;
-    rows += `<div class="lrow bid"><span class="px num">${fmt(s.bid)}</span><div class="bg"><b style="width:${s.bid_size/mx*100}%"></b></div><span class="sz num">${fmt(s.bid_size,0)}</span></div>`;
+    rows += `<div class="lrow ask"><span class="px num">${fmt(s.ask, dp)}</span><div class="bg"><b style="width:${s.ask_size/mx*100}%"></b></div><span class="sz num">${fmt(s.ask_size,0)}</span></div>`;
+    rows += `<div class="mid-row num">spread ${spr(s)} · top of book only (L1)</div>`;
+    rows += `<div class="lrow bid"><span class="px num">${fmt(s.bid, dp)}</span><div class="bg"><b style="width:${s.bid_size/mx*100}%"></b></div><span class="sz num">${fmt(s.bid_size,0)}</span></div>`;
     $('#f-src').textContent = 'L1 sizes';
   } else { rows = '<div class="empty">No quote yet</div>'; $('#f-src').textContent = ''; }
   $('#ladder').innerHTML = rows;
   $('#feat').innerHTML = f ? [['Imbalance',f.imb_ema],['Microprice',f.micro],['Momentum bp',f.mom_bps],['Score',f.score]]
       .map(([l,v]) => `<div><div class="l">${l}</div><div class="v num ${cls(v)}">${v>0?'+':''}${fmt(v, l==='Momentum bp'?1:2)}</div></div>`).join('') : '';
   line($('#c-px'), s.hist.map(h=>h[0]));
-  $('#f-px-r').textContent = s.hist.length>1 ? fmt(Math.min(...s.hist.map(h=>h[0]))) + ' – ' + fmt(Math.max(...s.hist.map(h=>h[0]))) : '';
+  $('#f-px-r').textContent = s.hist.length>1 ? fmt(Math.min(...s.hist.map(h=>h[0])), dp) + ' – ' + fmt(Math.max(...s.hist.map(h=>h[0])), dp) : '';
   const thr = S.config.entry_threshold; $('#f-thr').textContent = thr;
   line($('#c-sc'), s.hist.map(h=>h[1]), {min:-1, max:1, guides:[0, thr, -thr], color:'#60a5fa', baseline:0});
 }

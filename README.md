@@ -1,5 +1,7 @@
 # NDX Options · LOB Trader
 
+*Also trades spot FX on IDEALPRO with `--asset fx` (see FX mode below).*
+
 Paper-trades **options on the ten most liquid NASDAQ-100 stocks** through the Interactive Brokers
 TWS API, using **limit-order-book pressure on the underlying** as the signal, and shows everything
 in a live web dashboard.
@@ -24,6 +26,34 @@ python -m venv .venv
 # Tests (virtual clock, ~15 s)
 .\.venv\Scripts\python.exe -m pytest -q
 ```
+
+## FX mode (free real-time data)
+
+US stock and option quotes need paid IBKR subscriptions. IDEALPRO **spot FX** quotes and
+**L2 depth** are free, so the same order-book engine can also trade currency pairs:
+
+```powershell
+# simulated FX market
+.\.venv\Scripts\python.exe run.py --asset fx
+
+# IBKR paper, IDEALPRO pairs (USD.JPY EUR.JPY NZD.USD USD.MXN by default)
+.\.venv\Scripts\python.exe run.py --asset fx --mode ib --max-entries-per-min 5
+```
+
+What changes in FX mode:
+
+- **Instrument:** the pair itself, not an option. A bullish book **buys** the pair, a bearish book
+  **sells it short**; exits buy back / sell out.
+- **Size:** 100,000 base-currency units per trade (`--fx-quantity`). IB's FX commission is about
+  0.2 bp of value with a **$2 minimum per order**, so smaller trades pay a much higher rate.
+- **Exits in basis points:** +2.0 bp take-profit, −1.5 bp stop (marked at the price you could close
+  at), plus the same 25 s time stop and signal-flip exit.
+- **Spread filter:** skip if the spread is wider than 1.0 bp.
+- **P&L in USD:** JPY/MXN P&L is converted with the live USD.JPY / USD.MXN rate (EUR.JPY needs
+  USD.JPY in the watchlist).
+- **Session:** Sunday 17:00 – Friday 17:00 ET; flatten 16:45 ET, no trading 16:55–17:15 ET (daily rollover).
+- Only these four pairs stream with `ibapi` 9.81 from pip; EUR.USD, GBP.USD, crypto and others fail
+  with IB error 10285 until `ibapi` is upgraded to IB's newer client.
 
 ## What the dashboard shows
 

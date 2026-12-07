@@ -21,7 +21,7 @@ from ibapi.order import Order
 from ibapi.wrapper import EWrapper
 
 from .config import LIVE_PORTS
-from .models import Book, Gateway, OptionSpec, OrderEvent, OrderReq, Quote
+from .models import Book, FxSpec, Gateway, OptionSpec, OrderEvent, OrderReq, Quote
 
 log = logging.getLogger("ib")
 
@@ -126,6 +126,8 @@ class IBGateway(Gateway):
         self.events: queue.Queue = queue.Queue()
         self.depth_available = True
         self.read_only = False
+        self.fx = getattr(cfg, "asset", "options") == "fx"
+        self._smart_depth = not self.fx   # IDEALPRO depth is per-venue, not SMART-aggregated
 
         self.app: _Wrapper | None = None
         self.port: int | None = None
@@ -201,7 +203,7 @@ class IBGateway(Gateway):
             for sym in self.cfg.symbols:
                 rid = next(self._rid)
                 self._md[rid] = ("u", sym)
-                app.reqMktData(rid, self._stock(sym), "", False, False, [])
+                app.reqMktData(rid, self._underlying(sym), "", False, False, [])
 
     def stop(self, quiet: bool = False) -> None:
         app, self.app, self.connected = self.app, None, False
@@ -268,7 +270,7 @@ class IBGateway(Gateway):
                     self._depth_by_sym.pop(s, None)
                     self.books.pop(s, None)
                     try:
-                        self.app.cancelMktDepth(rid, True)
+                        self.app.cancelMktDepth(rid, self._smart_depth)
                     except Exception:  # noqa: BLE001
                         pass
             return
@@ -303,6 +305,25 @@ class IBGateway(Gateway):
         c = Contract()
         c.symbol, c.secType, c.exchange, c.currency = sym, "STK", "SMART", "USD"
         return c
+
+    @staticmethod
+    def _fx(pair: str) -> Contract:
+        base, quote = pair.split(".")
+        c = Contract()
+        c.symbol, c.secType, c.exchange, c.currency = base, "CASH", "IDEALPRO", quote
+        return c
+
+    def _underlying(self, sym: str) -> Contract:
+        return self._fx(sym) if self.fx else self._stock(sym)
+
+    def resolve_fx(self, symbol: str) -> FxSpec | None:
+        if not self.connected or self.app is None:
+            return None
+        r = self._call(self.app.reqContractDetails, self._fx(symbol))
+        if not r.data:
+            raise RuntimeError(f"no IDEALPRO contract for {symbol}: {r.err}")
+        d = r.data[0]
+        return FxSpec(symbol, d.contract.conId, d.minTick or 0.00005)
 
     @staticmethod
     def _opt_contract(spec: OptionSpec) -> Contract:
@@ -442,14 +463,15 @@ class IBGateway(Gateway):
                     self._depth_req.pop(rid, None)
                     self._depth_raw.pop(sym, None)
                     self.books.pop(sym, None)
-                    self.app.cancelMktDepth(rid, True)
+                    self.app.cancelMktDepth(rid, self._smart_depth)
             for sym in want:
                 if sym not in self._depth_by_sym:
                     rid = next(self._rid)
                     self._depth_by_sym[sym] = rid
                     self._depth_req[rid] = sym
                     self._depth_raw[sym] = {"bids": [], "asks": []}
-                    self.app.reqMktDepth(rid, self._stock(sym), self.cfg.depth_levels * 2, True, [])
+                    self.app.reqMktDepth(rid, self._underlying(sym), self.cfg.depth_levels * 2,
+                                         self._smart_depth, [])
 
     def _on_depth(self, rid: int, pos: int, op: int, side: int, price: float, size: float) -> None:
         sym = self._depth_req.get(rid)
@@ -487,14 +509,15 @@ class IBGateway(Gateway):
         o.action = req.action
         o.orderType = "MKT" if req.limit is None else "LMT"
         o.totalQuantity = req.qty
+        fx = isinstance(req.spec, FxSpec)
         if req.limit is not None:
-            o.lmtPrice = round(req.limit, 2)
+            o.lmtPrice = round(req.limit, 8 if fx else 2)
         o.tif = "DAY"
         o.transmit = True
         o.eTradeOnly = False        # avoids error 10268 on newer API servers
         o.firmQuoteOnly = False
         self._orders[req.oid] = req
-        self.app.placeOrder(req.oid, self._opt_contract(req.spec), o)
+        self.app.placeOrder(req.oid, self._fx(req.spec.symbol) if fx else self._opt_contract(req.spec), o)
 
     def cancel(self, oid: int) -> None:
         if not self.connected or self.app is None:
@@ -520,4 +543,5 @@ class IBGateway(Gateway):
     def _on_commission(self, rep) -> None:
         oid = self._exec_oid.get(rep.execId)
         if oid is not None and rep.commission < 1e9:  # IB sends DBL_MAX when unknown
-            self.events.put(OrderEvent("commission", oid, commission=float(rep.commission)))
+            self.events.put(OrderEvent("commission", oid, commission=float(rep.commission),
+                                       ccy=getattr(rep, "currency", "") or "USD"))
