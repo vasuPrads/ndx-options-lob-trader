@@ -36,7 +36,7 @@ US stock and option quotes need paid IBKR subscriptions. IDEALPRO **spot FX** qu
 # simulated FX market
 .\.venv\Scripts\python.exe run.py --asset fx
 
-# IBKR paper, IDEALPRO pairs (USD.JPY EUR.JPY NZD.USD USD.MXN by default)
+# IBKR paper, IDEALPRO pairs (USD.JPY EUR.JPY NZD.USD by default; the cost gate is on)
 .\.venv\Scripts\python.exe run.py --asset fx --mode ib --max-entries-per-min 5
 ```
 
@@ -49,11 +49,36 @@ What changes in FX mode:
 - **Exits in basis points:** +2.0 bp take-profit, −1.5 bp stop (marked at the price you could close
   at), plus the same 25 s time stop and signal-flip exit.
 - **Spread filter:** skip if the spread is wider than 1.0 bp.
-- **P&L in USD:** JPY/MXN P&L is converted with the live USD.JPY / USD.MXN rate (EUR.JPY needs
-  USD.JPY in the watchlist).
+- **P&L in USD:** JPY P&L is converted with the live USD.JPY rate (EUR.JPY needs USD.JPY in the
+  watchlist). USD.MXN is no longer in the default watchlist (its ~1 bp spread cost over half of the
+  first paper run's loss); ask for it with `--symbols` if you want it.
 - **Session:** Sunday 17:00 – Friday 17:00 ET; flatten 16:45 ET, no trading 16:55–17:15 ET (daily rollover).
-- Only these four pairs stream with `ibapi` 9.81 from pip; EUR.USD, GBP.USD, crypto and others fail
+- Only these pairs (and USD.MXN) stream with `ibapi` 9.81 from pip; EUR.USD, GBP.USD, crypto and others fail
   with IB error 10285 until `ibapi` is upgraded to IB's newer client.
+
+### What the first live paper run taught (and what changed)
+
+A 20-minute run on the IBKR paper account (threshold 0.30) lost $225 net: 21 round trips, 1 winner,
+$86 of it commission. The price moved against the entries by ~0.2 bp at mid, and spread plus
+commission added another ~0.9 bp. So the code now does the following:
+
+- **Cost gate** (`trader/costgate.py`, on by default with `--mode ib`, `--cost-gate off` to disable):
+  an entry is allowed only if the *recorded* expected move for that pair and score bucket, minus one
+  standard error, beats spread + round-trip commission + 0.1 bp. Build the model from recordings
+  with `scripts\build_cost_gate.py`. With today's data it blocks everything, which is the point.
+- **Marketable exits:** every FX exit except take-profit is sent as a market order immediately; a
+  take-profit limit rests for one cycle, then goes to market. Exits are no longer cancel-and-resent.
+- **Exit diagnostics:** each exit logs trigger->order and order->fill time, order status changes and
+  slippage against the price that triggered it; a watchdog re-sends an unacknowledged cancel and
+  logs `EXIT SLOW` when an exit has not filled after 6 s. Stored in the `exits` table.
+- **Entry probes:** after every entry attempt (filled or not) the mid-price move in the signal's
+  direction is recorded at 5, 10 and 25 s (`entry_probes` table, `MISSED` lines in the log). If the
+  unfilled entries show a better move than the filled ones, our limit orders are being left behind
+  when the signal is right.
+- **Offline experiments** (`scripts\experiment_signal.py`): cost gate, a refit score with an
+  order-flow-imbalance feature, and a volatility filter, all trained on the first 60 % of a recording
+  and judged on the last 40 %.
+- **Post-mortem** of any run: `.\.venv\Scripts\python.exe scripts\analyze_run.py`.
 
 ## Measuring the signal before trading it
 

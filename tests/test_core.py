@@ -285,3 +285,120 @@ def test_engine_resubscribes_while_data_blocked():
         eng.step(now)
     assert len(calls) == 3                     # at 0 s, 30 s, 60 s
     assert all(b.startswith("no market data") for b in eng.block.values())
+
+
+# ---- fixes after the first 20-minute FX paper run ---------------------------------
+def test_fx_default_universe_drops_usdmxn():
+    from trader.config import FX_UNIVERSE
+    assert "USD.MXN" not in FX_UNIVERSE and len(FX_UNIVERSE) == 3
+
+
+def test_round_trip_commission_matches_ib_fx_schedule():
+    from trader.costgate import round_trip_commission_bps
+    assert abs(round_trip_commission_bps(100_000) - 0.4) < 1e-9          # $2 minimum per order, both ways
+    assert abs(round_trip_commission_bps(53_400) - 4.0 / 53_400 * 1e4) < 1e-9
+    assert round_trip_commission_bps(0) == 0.0
+    assert round_trip_commission_bps(5_000_000) > 0.4 - 1e-9              # >$1M: 0.2 bp, not the minimum
+
+
+def _model(mean, se=0.0, n=100):
+    return {"horizon_s": 25.0, "buckets": {"USD.JPY": [
+        {"lo": 0.2, "hi": 0.4, "n": n, "n_raw": n * 20, "mean_bps": mean, "se_bps": se},
+        {"lo": 0.4, "hi": 1.01, "n": 5, "n_raw": 50, "mean_bps": 9.0, "se_bps": 0.0}]}}
+
+
+def test_cost_gate_decisions():
+    from trader.costgate import CostGate
+    assert not CostGate(None).check("USD.JPY", 0.3, 0.2, 0.4, 0.1).ok              # no model: block everything
+    low = CostGate(_model(0.05, 0.02))
+    d = low.check("USD.JPY", 0.3, 0.2, 0.4, 0.1)                                    # 0.03 bp vs 0.7 bp cost
+    assert not d.ok and "expected" in d.why and abs(d.cost_bps - 0.7) < 1e-9
+    assert low.check("USD.JPY", -0.3, 0.2, 0.4, 0.1).expected_bps == d.expected_bps  # sign of the score does not matter
+    assert not low.check("USD.JPY", 0.5, 0.2, 0.4, 0.1).ok                          # too few samples in that bucket
+    assert not low.check("USD.JPY", 0.1, 0.2, 0.4, 0.1).ok                          # below the lowest bucket
+    assert not low.check("NZD.USD", 0.3, 0.2, 0.4, 0.1).ok                          # pair not in the model
+    assert CostGate(_model(2.0, 0.2)).check("USD.JPY", 0.3, 0.2, 0.4, 0.1).ok       # 1.8 bp beats 0.7 bp
+    assert not CostGate(_model(0.75, 0.2)).check("USD.JPY", 0.3, 0.2, 0.4, 0.1).ok  # mean - SE = 0.55 < 0.7
+
+
+def test_cost_gate_blocks_entries_in_engine_unless_edge_beats_cost():
+    from trader.costgate import CostGate
+    blocked = {"horizon_s": 25.0, "buckets": {s: [{"lo": 0.2, "hi": 1.01, "n": 500, "n_raw": 9000,
+                                                     "mean_bps": 0.05, "se_bps": 0.01}]
+                                                for s in ("USD.JPY", "EUR.JPY", "NZD.USD")}}
+    c = cfg(asset="fx", symbols=["USD.JPY", "EUR.JPY", "NZD.USD"], fx_cost_gate=True,
+            fx_gate_model="data/models/__does_not_exist__.json", entry_threshold=0.30)
+    for model, expect_trades in ((blocked, False), ({**blocked, "buckets": {
+            s: [{**r, "mean_bps": 30.0} for r in rows] for s, rows in blocked["buckets"].items()}}, True)):
+        gw = SimGateway(c)
+        eng = Engine(c, gw, Store(":memory:"))
+        eng.cost_gate = CostGate(model)
+        now = time.time()
+        gw.step(now)
+        for _ in range(1500):
+            now += 0.1
+            gw.step(now)
+            eng.step(now)
+        assert bool(eng.closed or eng.active) == expect_trades
+        if not expect_trades:
+            assert eng.gate_stats["checks"] > 0 and eng.gate_stats["passed"] == 0
+            assert any(str(b).startswith("cost gate") for b in eng.block.values())
+
+
+def test_cost_gate_without_model_blocks_and_says_so():
+    c = cfg(asset="fx", symbols=["USD.JPY"], fx_cost_gate=True, fx_gate_model="data/models/__does_not_exist__.json")
+    eng = Engine(c, SimGateway(c), Store(":memory:"))
+    assert not eng.cost_gate.ready
+    assert any("no model" in l["msg"] for l in eng.logs)
+
+
+def test_fx_exits_are_marketable_immediately_except_tp():
+    c = cfg(asset="fx", symbols=["USD.JPY", "EUR.JPY", "NZD.USD"])
+    gw = SimGateway(c)
+    sent = []
+    real_place = gw.place
+    gw.place = lambda req: (sent.append(req), real_place(req))
+    eng = Engine(c, gw, Store(":memory:"))
+    now = time.time()
+    gw.step(now)
+    for _ in range(3000):
+        now += 0.1
+        gw.step(now)
+        eng.step(now)
+    exits = [r for r in sent if r.tag.startswith("exit:")]
+    assert exits and eng.closed
+    for r in exits:
+        if r.tag != "exit:TP":
+            assert r.limit is None, f"{r.tag} must be a market order, got limit {r.limit}"
+    # every closed position carries the trigger bookkeeping used for the slippage report
+    for p in eng.closed:
+        assert p.trig_ts > 0 and p.exit_first_ts >= p.trig_ts and p.trig_mark > 0
+    assert any("slippage" in l["msg"] for l in eng.logs if l["msg"].startswith("CLOSED"))
+    rows = eng.store._db.execute("SELECT COUNT(*) FROM exits").fetchone()[0]
+    assert rows == len(eng.closed)
+
+
+def test_stuck_exit_watchdog_resends_cancel_and_warns():
+    from trader.engine import Position
+    from trader.models import FxSpec
+    eng, gw, now = run_sim(2, asset="fx", symbols=["USD.JPY"])
+    cancels = []
+    gw.cancel = lambda oid: cancels.append(oid)
+    pos = Position(1, "USD.JPY", FxSpec("USD.JPY", 1, 0.005), 1, 100_000, 0.4, state="closing")
+    pos.exit_oid, pos.exit_first_ts, pos.exit_sent_ts = 5, 100.0, 100.0
+    pos.replace_pending, pos.exit_cancel_ts, pos.exit_reason = True, 100.0, "TIME"
+    eng._watch_exit(pos, 101.0)
+    assert cancels == []                         # not yet unacknowledged long enough
+    eng._watch_exit(pos, 103.0)
+    assert cancels == [5]                        # cancel re-sent after 2 s
+    eng._watch_exit(pos, 107.0)
+    assert pos.slow_warned and any(l["msg"].startswith("EXIT SLOW") for l in eng.logs)
+
+
+def test_entry_probes_record_price_move_for_filled_and_unfilled_entries():
+    eng, gw, now = run_sim(300, asset="fx", symbols=["USD.JPY", "EUR.JPY", "NZD.USD"])
+    rows = eng.store._db.execute(
+        "SELECT filled, move_5, move_10, move_25 FROM entry_probes").fetchall()
+    assert rows, "every entry attempt should leave a probe"
+    assert all(r[1] is not None and r[2] is not None and r[3] is not None for r in rows)
+    assert {r[0] for r in rows} <= {0, 1}

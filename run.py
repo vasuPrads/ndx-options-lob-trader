@@ -33,6 +33,12 @@ def main() -> None:
     ap.add_argument("--fx-quantity", type=int, default=100_000, help="FX base-currency units per trade")
     ap.add_argument("--entry-threshold", type=float, default=0.55,
                     help="|signal score| needed (for 3 ticks) to enter; lower = more, noisier trades")
+    ap.add_argument("--cost-gate", choices=["auto", "on", "off"], default="auto",
+                    help="FX only: enter only when the recorded expected move beats spread + commission "
+                         "(auto = on for --mode ib, off for the rigged simulation)")
+    ap.add_argument("--gate-model", default="data/models/cost_gate.json",
+                    help="model built by scripts/build_cost_gate.py")
+    ap.add_argument("--gate-margin-bps", type=float, default=0.10, help="extra edge required over cost, in bp")
     ap.add_argument("--seed", type=int, help="sim random seed")
     a = ap.parse_args()
 
@@ -50,6 +56,8 @@ def main() -> None:
         enforce_session=(a.mode == "ib") and not a.ignore_hours,
         max_entries_per_min=a.max_entries_per_min, max_open_positions=a.max_open,
         max_daily_loss=a.max_daily_loss, entry_threshold=a.entry_threshold, quantity=a.quantity, fx_quantity=a.fx_quantity, sim_seed=a.seed,
+        fx_cost_gate=(a.cost_gate == "on") or (a.cost_gate == "auto" and a.mode == "ib"),
+        fx_gate_model=a.gate_model, fx_gate_margin_bps=a.gate_margin_bps,
     )
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     logging.getLogger("ibapi").setLevel(logging.WARNING)  # the client logs every message at INFO

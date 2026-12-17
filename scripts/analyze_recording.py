@@ -46,7 +46,8 @@ def load(paths):
                 if bid <= 0 or ask <= 0 or ask < bid:
                     continue
                 row = {"ts": float(r["ts"]), "bid": bid, "ask": ask, "mid": (bid + ask) / 2,
-                       "spread_bps": (ask - bid) / ((bid + ask) / 2) * 1e4, "src": r["src"]}
+                       "spread_bps": (ask - bid) / ((bid + ask) / 2) * 1e4, "src": r["src"],
+                       "bs": float(r.get("bid_size") or 0.0), "as": float(r.get("ask_size") or 0.0)}
                 for f in FEATURES:
                     v = r.get(f, "")
                     row[f] = float(v) if v not in ("", None) else None

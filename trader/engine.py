@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from .config import Config
+from .costgate import CostGate, round_trip_commission_bps
 from .features import SymbolFeatures, Snapshot
 from .models import MULT, FxSpec, Gateway, OptionSpec, OrderEvent, OrderReq, price_decimals
 from .risk import RiskManager, session_state
@@ -67,6 +68,15 @@ class Position:
     side: int = 1                   # +1 bought to open, -1 sold to open
     mult: float = MULT              # 100 for options, 1 for FX (qty is in base units)
     usd_rate: float = 1.0           # USD per 1 unit of the price currency (JPY, MXN, ...)
+    # --- diagnostics (FX): why and how fast we got out ---
+    signal_mid: float = 0.0         # mid when the entry was sent
+    trig_ts: float = 0.0            # when the exit rule fired
+    trig_mark: float = 0.0          # the price we could close at when it fired
+    exit_first_ts: float = 0.0      # first exit order sent
+    exit_is_market: bool = False
+    exit_cancel_ts: float = 0.0
+    exit_status: str = ""
+    slow_warned: bool = False
 
     @property
     def entry_px(self) -> float:
@@ -142,6 +152,26 @@ class Engine:
         self.pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="engine")
         self.snapshot_data: dict = {}
         self.session = ("open", "")
+        self.cost_gate = CostGate.load(cfg.fx_gate_model) if (self.fx and cfg.fx_cost_gate) else None
+        self.gate_stats = {"checks": 0, "passed": 0, "closest": None}
+        self._gate_note_ts = 0.0
+        self.probes: list = []
+        self._startup_notes()
+
+    def _startup_notes(self) -> None:
+        if self.cost_gate is None:
+            if self.fx:
+                self.note("cost gate OFF - entering on the score alone (the paper run it was built from lost money this way)", "warn")
+            return
+        g = self.cost_gate
+        if not g.ready:
+            self.note(f"cost gate ON but no model at {self.cfg.fx_gate_model} - every entry will be blocked "
+                      "until you run scripts/build_cost_gate.py", "warn")
+        else:
+            self.note(f"cost gate ON: horizon {g.horizon_s:g}s, margin {self.cfg.fx_gate_margin_bps:g} bp, "
+                      f"min {self.cfg.fx_gate_min_samples} samples (model built {g.model.get('built', '?')})")
+            if abs(g.horizon_s - self.cfg.max_hold_s) > 1e-6:
+                self.note(f"cost-gate horizon {g.horizon_s:g}s differs from the time stop {self.cfg.max_hold_s:g}s", "warn")
 
     # ---- instrument helpers ------------------------------------------------
     def _quote(self, spec):
@@ -288,7 +318,12 @@ class Engine:
             if pos.state == "closed":
                 self.store.update_commission(self.run_id, pos.pid, pos.commission, pos.net)
         elif ev.kind == "status" and ev.status in DEAD:
+            if self.fx and role == "exit":
+                self.note(f"exit order {ev.oid} {pos.spec.label}: {ev.status}", now=now)
             self._order_dead(pos, role, ev.oid, ev.status, now)
+        elif ev.kind == "status" and self.fx and role == "exit" and ev.status != pos.exit_status:
+            pos.exit_status = ev.status
+            self.note(f"exit order {ev.oid} {pos.spec.label}: {ev.status} (filled {ev.qty:,.0f})", now=now)
         elif ev.kind == "error":
             if ev.code in REJECT_CODES or "reject" in ev.msg.lower():
                 self.note(f"order {ev.oid} rejected [{ev.code}] {ev.msg}", "warn", now)
@@ -325,8 +360,19 @@ class Engine:
         self.active.pop(pos.sym, None)
         self.closed.append(pos)
         self.store.add_trade(self.run_id, self.cfg.mode, self.trade_row(pos))
+        extra = ""
+        if self.fx and pos.trig_ts and pos.trig_mark > 0 and pos.exit_px > 0:
+            # positive slippage = we got a worse price than the one that triggered the exit
+            slip = pos.side * (pos.trig_mark - pos.exit_px) / pos.trig_mark * 1e4
+            extra = (f" | trigger->order {pos.exit_first_ts - pos.trig_ts:.1f}s, order->fill {now - pos.exit_first_ts:.1f}s, "
+                     f"slippage {slip:+.2f} bp, {pos.exit_attempts} order(s)")
+            try:
+                self.store.add_exit(self.run_id, pos.pid, pos.sym, pos.exit_reason, pos.trig_ts, pos.exit_first_ts,
+                                    now, pos.trig_mark, pos.exit_px, slip, pos.exit_attempts, int(pos.exit_is_market))
+            except Exception:  # noqa: BLE001
+                pass
         self.note(f"CLOSED  {pos.spec.label} {pos.exit_reason} entry {self._px(pos.sym, pos.entry_px)} "
-                  f"exit {self._px(pos.sym, pos.exit_px)} net ${pos.net:+.2f}", now=now)
+                  f"exit {self._px(pos.sym, pos.exit_px)} net ${pos.net:+.2f}{extra}", now=now)
 
     # ---- chains / subscriptions -------------------------------------------
     def _maintain_chains(self, now: float) -> None:
@@ -430,12 +476,37 @@ class Engine:
                 if reason is None and self.risk.killed:
                     reason = "KILL"
                 if reason:
+                    if self.fx:
+                        pos.trig_ts = now
+                        pos.trig_mark = ((oq.bid if pos.side > 0 else oq.ask) if (oq and oq.valid) else 0.0)
                     self.begin_exit(pos, reason, now)
             elif pos.state == "closing":
-                if (not pos.replace_pending and pos.exit_attempts < 8
+                if self.fx:
+                    self._watch_exit(pos, now)
+                # A market exit is never cancelled and re-sent: it either fills at once or the
+                # watchdog tells us why not. Only a resting limit (TP) gets re-priced.
+                if (not pos.exit_is_market and not pos.replace_pending and pos.exit_attempts < 8
                         and now - pos.exit_sent_ts > self.cfg.exit_replace_s):
                     pos.replace_pending = True
+                    pos.exit_cancel_ts = now
                     self.gw.cancel(pos.exit_oid)
+
+    def _watch_exit(self, pos: Position, now: float) -> None:
+        """Diagnose exits that are not filling: re-send unacknowledged cancels, shout when slow."""
+        c = self.cfg
+        if pos.replace_pending and now - pos.exit_cancel_ts > c.fx_exit_cancel_resend_s:
+            pos.exit_cancel_ts = now
+            self.note(f"EXIT {pos.spec.label}: cancel of order {pos.exit_oid} not acknowledged after "
+                      f"{c.fx_exit_cancel_resend_s:g}s - re-sending it", "warn", now)
+            self.gw.cancel(pos.exit_oid)
+        age = now - pos.exit_first_ts if pos.exit_first_ts else 0.0
+        if age > c.fx_exit_watchdog_s and not pos.slow_warned:
+            pos.slow_warned = True
+            oq = self._quote(pos.spec)
+            self.note(f"EXIT SLOW {pos.spec.label} {pos.exit_reason}: {age:.1f}s since the first exit order; "
+                      f"order {pos.exit_oid} status '{pos.exit_status or 'none yet'}', attempt {pos.exit_attempts}, "
+                      f"{'market' if pos.exit_is_market else 'limit'}, quote "
+                      f"{oq.bid if oq else None} x {oq.ask if oq else None}", "warn", now)
 
     def begin_exit(self, pos: Position, reason: str, now: float, force_market: bool = False) -> None:
         remaining = pos.qty - pos.exit_qty
@@ -445,18 +516,32 @@ class Engine:
         pos.state = "closing"
         pos.exit_reason = pos.exit_reason or reason
         pos.exit_attempts += 1
-        market = force_market or pos.exit_attempts >= 4 or not (q and q.valid)
+        market = force_market or not (q and q.valid)
+        if self.fx:
+            # Marketable at once for every reason except TP (which may rest one cycle at the touch).
+            market = market or pos.exit_reason != "TP" or pos.exit_attempts >= self.cfg.fx_exit_market_after
+        else:
+            market = market or pos.exit_attempts >= 4
         limit = None
         if not market:
-            if self.fx:   # cross the spread, on IB's order-price grid
+            if self.fx:   # at the touch, on IB's order-price grid
                 tick = pos.spec.min_tick
                 limit = round_to(q.bid, tick, "down") if pos.side > 0 else round_to(q.ask, tick, "up")
             else:
                 limit = q.bid
         oid = self.gw.next_oid()
         pos.exit_oid, pos.exit_sent_ts, pos.replace_pending = oid, now, False
+        pos.exit_is_market = market
+        pos.exit_status = ""
+        if not pos.exit_first_ts:
+            pos.exit_first_ts = now
         self.orders[oid] = (pos, "exit")
         self.gw.place(OrderReq(oid, pos.spec, pos.close_action, remaining, limit, f"exit:{reason}"))
+        if self.fx:
+            held = now - pos.fill_ts if pos.fill_ts else 0.0
+            self.note(f"EXIT    {pos.close_action:<4} {pos.spec.label} x{remaining:,} "
+                      f"{'MKT' if market else 'lmt ' + self._px(pos.sym, limit)} ({pos.exit_reason}, held {held:.1f}s, "
+                      f"order {pos.exit_attempts}, trigger mark {self._px(pos.sym, pos.trig_mark) if pos.trig_mark else 'n/a'})", now=now)
 
     def _entries(self, now: float, gst: dict) -> None:
         sess = self.session[0]
@@ -553,6 +638,8 @@ class Engine:
         if rate is None:
             self.block[sym] = f"no USD rate for {spec.quote}"
             return
+        if self.cost_gate is not None and not self._cost_gate_ok(sym, spec, q, rate, now):
+            return
         tick = spec.min_tick
         if direction > 0:
             px = round_to(q.ask, tick, "up") + c.entry_slippage_ticks * tick
@@ -567,9 +654,71 @@ class Engine:
         self.orders[oid] = (pos, "entry")
         self.active[sym] = pos
         self.risk.record_entry(sym, now)
+        pos.signal_mid = q.mid
+        self.probes.append({"pos": pos, "sym": sym, "dir": direction, "score": pos.signal, "t0": now,
+                            "mid0": q.mid, "spread": spread_bps, "moves": {}})
         self.gw.place(OrderReq(oid, spec, pos.open_action, pos.want_qty, px, "entry"))
         self.note(f"ENTRY   {pos.open_action:<4} {sym} x{pos.want_qty:,} lmt {self._px(sym, px)} "
                   f"(score {pos.signal:+.2f}, spread {spread_bps:.2f} bp)", now=now)
+
+    def _cost_gate_ok(self, sym: str, spec: FxSpec, q, rate: float, now: float) -> bool:
+        """Enter only when the recorded expected move beats spread + round-trip commission + margin."""
+        c = self.cfg
+        notional = c.fx_quantity * q.mid * rate                      # USD value of one leg
+        comm_bps = round_trip_commission_bps(notional, c.fx_commission_bps, c.fx_commission_min)
+        spread_bps = q.spread / q.mid * 1e4
+        # Entering and leaving both cross the spread: that is `spread_bps` in total, not one side.
+        d = self.cost_gate.check(sym, self.snaps[sym].score, spread_bps, comm_bps,
+                                 c.fx_gate_margin_bps, c.fx_gate_min_samples)
+        self.gate_stats["checks"] += 1
+        gap = d.expected_bps - d.cost_bps
+        best = self.gate_stats["closest"]
+        if d.n >= c.fx_gate_min_samples and (best is None or gap > best[0]):
+            self.gate_stats["closest"] = (gap, sym, d.expected_bps, d.cost_bps)
+        if d.ok:
+            self.gate_stats["passed"] += 1
+            return True
+        self.block[sym] = d.why
+        if now - self._gate_note_ts > 120:
+            self._gate_note_ts = now
+            gs = self.gate_stats
+            near = (f"; closest: {gs['closest'][1]} expected {gs['closest'][2]:+.2f} bp vs cost {gs['closest'][3]:.2f} bp"
+                    if gs["closest"] else "")
+            self.note(f"cost gate: {gs['checks']} signal checks, {gs['passed']} passed{near}", now=now)
+        return False
+
+    # ---- entry probes: what did price do after each entry attempt? ------------
+    def _probes_tick(self, now: float) -> None:
+        if not self.probes:
+            return
+        keep = []
+        hs = self.cfg.probe_horizons_s
+        for pr in self.probes:
+            q = self.gw.underlying.get(pr["sym"])
+            age = now - pr["t0"]
+            if q and q.valid and q.fresh(now, self.cfg.stale_s):
+                for h in hs:
+                    if h not in pr["moves"] and age >= h:
+                        pr["moves"][h] = pr["dir"] * (q.mid / pr["mid0"] - 1.0) * 1e4
+            if len(pr["moves"]) == len(hs) or age > max(hs) + 30:
+                self._finish_probe(pr, now)
+            else:
+                keep.append(pr)
+        self.probes = keep
+
+    def _finish_probe(self, pr: dict, now: float) -> None:
+        pos: Position = pr["pos"]
+        filled = pos.qty > 0
+        m = pr["moves"]
+        try:
+            self.store.add_probe(self.run_id, pr["t0"], pr["sym"], pr["dir"], pr["score"], int(filled),
+                                 pr["spread"], pr["mid0"], *(m.get(h) for h in self.cfg.probe_horizons_s))
+        except Exception:  # noqa: BLE001
+            pass
+        if not filled:
+            txt = ", ".join(f"{h:g}s {m[h]:+.2f}" for h in self.cfg.probe_horizons_s if h in m)
+            self.note(f"MISSED  {pos.open_action:<4} {pr['sym']} (score {pr['score']:+.2f}): mid moved, in signal direction, {txt} bp "
+                      "after the entry was sent", now=now)
 
     # ---- kill switch -------------------------------------------------------
     def kill(self, reason: str) -> None:
@@ -615,6 +764,7 @@ class Engine:
         return self.realized() + self.unrealized(now)
 
     def _housekeeping(self, now: float) -> None:
+        self._probes_tick(now)
         if now - self._eq_ts >= 2.0:
             self._eq_ts = now
             r, u = self.realized(), self.unrealized(now)
@@ -682,6 +832,8 @@ class Engine:
                     "avg_net": round(realized / n, 2) if n else None,
                     "unfilled": self.unfilled, "rejected": self.rejected,
                     "net_liq": acct.get("NetLiquidation"), "buying_power": acct.get("BuyingPower")},
+            "cost_gate": ({"on": True, "ready": self.cost_gate.ready, "horizon_s": self.cost_gate.horizon_s,
+                           **self.gate_stats} if self.cost_gate is not None else {"on": False}),
             "symbols": syms, "positions": positions,
             "trades": [self.trade_row(p) for p in reversed(self.closed[-80:])],
             "equity": list(self.equity)[-400:],

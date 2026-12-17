@@ -14,6 +14,14 @@ CREATE TABLE IF NOT EXISTS trades (
 );
 CREATE TABLE IF NOT EXISTS equity (run_id INTEGER, ts REAL, realized REAL, unrealized REAL);
 CREATE TABLE IF NOT EXISTS events (run_id INTEGER, ts REAL, level TEXT, msg TEXT);
+CREATE TABLE IF NOT EXISTS exits (
+  run_id INTEGER, pid INTEGER, symbol TEXT, reason TEXT, trig_ts REAL, sent_ts REAL, fill_ts REAL,
+  trig_mark REAL, exit_px REAL, slip_bps REAL, orders INTEGER, market INTEGER
+);
+CREATE TABLE IF NOT EXISTS entry_probes (
+  run_id INTEGER, ts REAL, symbol TEXT, direction INTEGER, score REAL, filled INTEGER, spread_bps REAL,
+  mid0 REAL, move_5 REAL, move_10 REAL, move_25 REAL
+);
 """
 
 
@@ -42,6 +50,16 @@ class Store:
     def update_commission(self, run_id: int, pid: int, commission: float, net: float) -> None:
         self._exec("UPDATE trades SET commission=?, net=? WHERE run_id=? AND pid=?",
                    (commission, net, run_id, pid))
+
+    def add_exit(self, run_id, pid, symbol, reason, trig_ts, sent_ts, fill_ts, trig_mark, exit_px,
+                 slip_bps, orders, market) -> None:
+        self._exec("INSERT INTO exits VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (run_id, pid, symbol, reason, trig_ts, sent_ts, fill_ts, trig_mark, exit_px, slip_bps,
+                    orders, market))
+
+    def add_probe(self, run_id, ts, symbol, direction, score, filled, spread_bps, mid0, m5, m10, m25) -> None:
+        self._exec("INSERT INTO entry_probes VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                   (run_id, ts, symbol, direction, score, filled, spread_bps, mid0, m5, m10, m25))
 
     def add_equity(self, run_id: int, ts: float, realized: float, unrealized: float) -> None:
         self._exec("INSERT INTO equity VALUES (?,?,?,?)", (run_id, ts, realized, unrealized))

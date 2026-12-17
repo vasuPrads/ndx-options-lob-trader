@@ -8,7 +8,9 @@ UNIVERSE = ["NVDA", "TSLA", "AAPL", "AMZN", "META", "MSFT", "GOOGL", "AVGO", "AM
 
 # IDEALPRO FX pairs that stream through the API with ibapi 9.81 (others need a newer ibapi:
 # IB error 10285 "fractional size rules"). Real-time FX quotes + L2 depth are free on IBKR.
-FX_UNIVERSE = ["USD.JPY", "EUR.JPY", "NZD.USD", "USD.MXN"]
+# USD.MXN is no longer traded by default: its ~1 bp spread cost more than half of the first
+# 20-minute paper run's loss. It can still be requested with --symbols.
+FX_UNIVERSE = ["USD.JPY", "EUR.JPY", "NZD.USD"]
 
 # Never connect to these: they are IB's LIVE-trading ports.
 LIVE_PORTS = {4001, 7496}
@@ -63,8 +65,21 @@ class Config:
     fx_take_profit_bps: float = 2.0      # marked at the price we could close at
     fx_stop_loss_bps: float = 1.5
     fx_max_spread_bps: float = 1.0       # skip if (ask-bid)/mid is wider
-    fx_commission_bps: float = 0.2       # sim only: IBKR Pro FX ~0.2 bp of value, $2 minimum
+    fx_commission_bps: float = 0.2       # IBKR Pro FX ~0.2 bp of value, $2 minimum per order
     fx_commission_min: float = 2.0
+    # Exits are sent marketable at once (market order), never as a passive limit that can rest.
+    fx_exit_market_after: int = 2        # a TP limit that rests is re-priced once, then goes to market
+    fx_exit_cancel_resend_s: float = 2.0 # re-send an unacknowledged cancel this often
+    fx_exit_watchdog_s: float = 6.0      # warn when an exit has not filled this long after it was sent
+    # Cost gate: only enter when the *expected* move (from recordings, by score bucket) beats
+    # the round-trip cost (spread + commission) plus a margin. See scripts/build_cost_gate.py.
+    fx_cost_gate: bool = False          # run.py turns it on for --mode ib (see --cost-gate)
+    fx_gate_model: str = "data/models/cost_gate.json"
+    fx_gate_margin_bps: float = 0.10
+    fx_gate_min_samples: int = 30
+    # After every entry attempt the engine records the mid move over these horizons (seconds),
+    # filled or not, to test whether unfilled entries are the ones where the signal was right.
+    probe_horizons_s: tuple = (5.0, 10.0, 25.0)
 
     # ---- risk ------------------------------------------------------------
     max_open_positions: int = 5
