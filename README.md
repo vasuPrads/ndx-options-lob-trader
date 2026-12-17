@@ -1,15 +1,50 @@
-# NDX Options · LOB Trader
+<div align="center">
 
-*Also trades spot FX on IDEALPRO with `--asset fx` (see FX mode below).*
+<img src="https://capsule-render.vercel.app/api?type=waving&color=0:0d1117,50:00ff9c,100:0d1117&height=200&section=header&text=LOB%20Trader&fontSize=60&fontColor=00ff9c&fontAlignY=40&desc=order-book%20pressure%20%E2%86%92%20NASDAQ-100%20options%20%26%20spot%20FX%20%E2%80%A2%20paper%20only&descSize=16&descColor=c9d1d9&descAlignY=62" alt="LOB Trader" />
+
+![Python](https://img.shields.io/badge/Python-3.x-3776AB?style=for-the-badge&logo=python&logoColor=white&labelColor=0d1117)
+![FastAPI](https://img.shields.io/badge/FastAPI-WebSocket-009688?style=for-the-badge&logo=fastapi&logoColor=white&labelColor=0d1117)
+![IBKR](https://img.shields.io/badge/Interactive%20Brokers-TWS%20API-D6001C?style=for-the-badge&labelColor=0d1117)
+![Mode](https://img.shields.io/badge/mode-PAPER%20ONLY-00ff9c?style=for-the-badge&labelColor=0d1117)
+
+</div>
 
 Paper-trades **options on the ten most liquid NASDAQ-100 stocks** through the Interactive Brokers
 TWS API, using **limit-order-book pressure on the underlying** as the signal, and shows everything
-in a live web dashboard.
+in a live web dashboard. The same engine also trades **spot FX on IDEALPRO** (`--asset fx`).
 
+> [!WARNING]
 > **Paper trading only.** The code refuses live ports (4001/7496) and refuses to run unless every
 > account on the session is a paper account (`DU…`).
 
 Watchlist: `NVDA TSLA AAPL AMZN META MSFT GOOGL AVGO AMD NFLX` (edit `trader/config.py`).
+
+## Why this is interesting
+
+Most retail "bots" show a profitable backtest and stop there. This one is built around the opposite
+question: **does the signal beat what it costs to trade?** It records the live book, measures the
+signal offline, and has a **cost gate** that blocks any entry whose recorded expected move (minus one
+standard error) doesn't clear spread + round-trip commission. With today's data it blocks everything.
+That result is written down on purpose.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph feed[Market data]
+        IB[IBKR gateway<br/>L2 depth / top of book]
+        SIM[Synthetic market]
+    end
+    IB --> F
+    SIM --> F
+    F[features.py<br/>depth-weighted imbalance<br/>microprice offset<br/>2 s momentum] --> S{score ∈ -1..1<br/>≥ 0.55 for 3 ticks}
+    S --> CG[costgate.py<br/>edge − 1σ > spread + fees]
+    CG --> R[risk.py<br/>caps · cooldown<br/>kill switch · session clock]
+    R --> E[engine.py<br/>orders + position ledger]
+    E --> IB
+    E --> DB[(SQLite<br/>trades · exits · probes)]
+    E --> UI[FastAPI + WebSocket<br/>live dashboard]
+```
 
 ## Quick start (Windows / PowerShell)
 
@@ -26,6 +61,22 @@ python -m venv .venv
 # Tests (virtual clock, ~15 s)
 .\.venv\Scripts\python.exe -m pytest -q
 ```
+
+## How it trades
+
+1. **Signal** (per stock, ~10 Hz): depth-weighted book imbalance (L2 if your account has depth,
+   otherwise top-of-book sizes) + microprice offset + 2-second momentum → `score ∈ [-1, 1]`.
+2. **Gate:** `|score| ≥ 0.55` for 3 consecutive ticks.
+3. **Contract:** buy a near-ATM **call** (bullish) or **put** (bearish), expiry 2–14 days out; skip if
+   the option spread is wider than 6 % of mid or the premium is under $0.30.
+4. **Entry:** marketable limit at the ask (+1 tick of protection); cancel if unfilled after 2.5 s.
+5. **Exit:** +4 % take-profit, −3 % stop (marked at the bid), 25 s time stop, or signal flip; exits
+   are limit-at-bid, re-priced every 1.5 s, escalating to market.
+6. **Risk:** ≤ 5 open positions, 1 per stock, ≤ 20 entries/min, 3 s per-stock cooldown, $500 daily
+   loss limit (auto kill-switch), no entries in the first 5 / last 15 minutes of the session,
+   positions flattened before the close.
+
+All numbers live in `trader/config.py`.
 
 ## FX mode (free real-time data)
 
@@ -56,9 +107,9 @@ What changes in FX mode:
 - Only these pairs (and USD.MXN) stream with `ibapi` 9.81 from pip; EUR.USD, GBP.USD, crypto and others fail
   with IB error 10285 until `ibapi` is upgraded to IB's newer client.
 
-### What the first live paper run taught (and what changed)
+## What the first live paper run taught
 
-A 20-minute run on the IBKR paper account (threshold 0.30) lost $225 net: 21 round trips, 1 winner,
+A 20-minute run on the IBKR paper account (threshold 0.30) **lost $225 net**: 21 round trips, 1 winner,
 $86 of it commission. The price moved against the entries by ~0.2 bp at mid, and spread plus
 commission added another ~0.9 bp. So the code now does the following:
 
@@ -68,7 +119,7 @@ commission added another ~0.9 bp. So the code now does the following:
   with `scripts\build_cost_gate.py`. With today's data it blocks everything, which is the point.
 - **Marketable exits:** every FX exit except take-profit is sent as a market order immediately; a
   take-profit limit rests for one cycle, then goes to market. Exits are no longer cancel-and-resent.
-- **Exit diagnostics:** each exit logs trigger->order and order->fill time, order status changes and
+- **Exit diagnostics:** each exit logs trigger→order and order→fill time, order status changes and
   slippage against the price that triggered it; a watchdog re-sends an unacknowledged cancel and
   logs `EXIT SLOW` when an exit has not filled after 6 s. Stored in the `exits` table.
 - **Entry probes:** after every entry attempt (filled or not) the mid-price move in the signal's
@@ -99,28 +150,12 @@ commission, one position per symbol, for several thresholds and holding times. D
 the first three symbols while recording, so their rows always have L2. Stop the trader first: both
 need IB's ~3 depth slots. Log out of the live IBKR account everywhere, or IB cuts the paper data.
 
-## What the dashboard shows
+## Dashboard
 
 KPIs (day P&L, trades/min vs. cap, win rate, open positions, commissions), the 10-stock watchlist
 with live book-imbalance meters and signals, an order-book ladder + price/score charts for the
 selected stock, open positions, the trade blotter, the equity curve, an activity log, and
-**Flatten / Kill switch / Resume** buttons.
-
-## How it trades
-
-1. **Signal** (per stock, ~10 Hz): depth-weighted book imbalance (L2 if your account has depth,
-   otherwise top-of-book sizes) + microprice offset + 2-second momentum → `score ∈ [-1, 1]`.
-2. **Gate:** `|score| ≥ 0.55` for 3 consecutive ticks.
-3. **Contract:** buy a near-ATM **call** (bullish) or **put** (bearish), expiry 2–14 days out; skip if
-   the option spread is wider than 6 % of mid or the premium is under $0.30.
-4. **Entry:** marketable limit at the ask (+1 tick of protection); cancel if unfilled after 2.5 s.
-5. **Exit:** +4 % take-profit, −3 % stop (marked at the bid), 25 s time stop, or signal flip; exits
-   are limit-at-bid, re-priced every 1.5 s, escalating to market.
-6. **Risk:** ≤ 5 open positions, 1 per stock, ≤ 20 entries/min, 3 s per-stock cooldown, $500 daily
-   loss limit (auto kill-switch), no entries in the first 5 / last 15 minutes of the session,
-   positions flattened before the close.
-
-All numbers live in `trader/config.py`.
+**Flatten / Kill switch / Resume** buttons. Vanilla JS, no CDN.
 
 ## Layout
 
@@ -128,11 +163,13 @@ All numbers live in `trader/config.py`.
 run.py                    launcher (CLI flags: --mode, --port, --max-entries-per-min, ...)
 trader/engine.py          brain: features -> signal -> risk -> orders -> position ledger
 trader/features.py        LOB features          trader/strategy.py   entry gate + exit rules
+trader/costgate.py        recorded-edge vs. cost gate
 trader/risk.py            limits, kill switch, session clock
 trader/ib_gateway.py      IBKR (ibapi) gateway  trader/sim_gateway.py synthetic market
 trader/server.py          FastAPI + WebSocket   trader/store.py      SQLite (data/trader.db)
 ui/index.html             dashboard (vanilla JS, no CDN)
-scripts/ib_order_smoke_test.py   place + cancel one non-fillable paper order
+scripts/                  record_book, analyze_recording, analyze_run, build_cost_gate,
+                          experiment_signal, ib_order_smoke_test
 ```
 
 ## Things to know before trusting any result
@@ -150,3 +187,7 @@ scripts/ib_order_smoke_test.py   place + cancel one non-fillable paper order
   book pressure predicts price. Neither paper P&L nor sim P&L is evidence of a real edge.
 - Positions are not recovered across restarts; close anything left open in Gateway/TWS.
 - US market holidays are not in the session clock (stale-quote checks still stop entries).
+
+<div align="center">
+<sub>Not financial advice. Research code. Paper money only.</sub>
+</div>
